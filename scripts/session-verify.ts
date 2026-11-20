@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
  * Verify the stored Amazon session works, without the server running.
- * Usage: npm run session:verify
+ * Usage: npm run session:verify -- --service=reports|ads
  *
- * Makes one throttled request to KDP reports. Prints no cookie values.
+ * Read-only service dashboard verification with throttled requests. No cookie values.
  */
-import { checkSession } from '../server/src/kdpClient.js'
+import { checkServiceSession, serviceFromArgs } from '../server/src/serviceSession.js'
 import {
   readSessionMeta,
   sessionExists,
@@ -13,6 +13,8 @@ import {
   sessionFilePath,
 } from '../server/src/session.js'
 import { hasDisplay, resolveChromiumExecutablePath } from '../server/src/browserLaunch.js'
+
+const service = serviceFromArgs(process.argv.slice(2))
 
 console.log(`Session file: ${sessionFilePath()}`)
 console.log(`Display available: ${hasDisplay() ? 'yes' : 'no (headless-only host)'}`)
@@ -32,18 +34,15 @@ if (!(await sessionFileIsPrivate())) {
 const { savedAt } = await readSessionMeta()
 console.log(`Saved at: ${savedAt ?? 'unknown'}`)
 
-const result = await checkSession().catch(error => {
+const result = await checkServiceSession(service).catch(error => {
   console.error(JSON.stringify({ code: error.code ?? (error.name === 'KdpClientError' ? 'kdp' : 'unknown'), error: error.message }))
   console.error('Fix reported error before requesting login. Saved session preserved.')
   process.exit(2)
 })
 if (!result.connected) {
   console.error('\nSession is NOT valid — Amazon redirected to sign-in, or the cookies expired.')
-  console.error('Route is healthy but Amazon requires authentication. Run npm run login:remote once.')
+  console.error(`Route is healthy but Amazon requires authentication. Run npm run login:remote -- --service=${service}.`)
   process.exit(1)
 }
 
-console.log('\nSession is valid. Connected to Amazon KDP.')
-if (result.accountCreationDate) {
-  console.log(`Account creation date reported by KDP: ${result.accountCreationDate}`)
-}
+console.log(`\nSession is valid. Connected to Amazon ${service}.`)

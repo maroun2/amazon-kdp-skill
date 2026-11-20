@@ -1,3 +1,4 @@
+import { settleAuth } from './authState.js'
 import { KdpAuthError, KdpChallengeError, KdpClientError } from './kdpClient.js'
 import type { APIResponse, Page } from 'playwright'
 import { kdpThrottle } from './kdpRateLimit.js'
@@ -12,8 +13,8 @@ export async function kdpGoto(
 ) {
   await kdpThrottle()
   const response = await page.goto(url, options)
-  if (/captcha|robotcheck/i.test(page.url()) || await page.locator('#captchacharacters').count()) throw new KdpChallengeError()
-  if (/\/ap\/signin|\/signin/i.test(page.url())) throw new KdpAuthError()
+  await settleAuth(page)
+  if (response && response.status() >= 400 && response.url() === page.url()) throw new KdpClientError(`Navigation failed (${response.status()}); session expiry not established.`)
   return response
 }
 

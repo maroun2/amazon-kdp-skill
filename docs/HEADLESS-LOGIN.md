@@ -181,17 +181,9 @@ npm run browser:check
   another country is exactly the pattern that triggers re-authentication, so expect to
   re-import more often than the cookie expiry suggests.
 
-**The re-auth signal.** Amazon does not return a clean 401 — it 302s to a sign-in page.
-The code treats that as `KdpAuthError` (`server/src/kdpClient.ts`), triggered by
-`page.url().toLowerCase().includes('signin')`. You will see:
-
-- `npm run session:verify` → `Session is NOT valid — Amazon redirected to sign-in, or the
-  cookies expired.` (exit 1)
-- the HTTP API → `{"error": "Amazon KDP session expired or not connected.", "code": "auth"}`
-- `GET /api/kdp/status` → `connected: false`
-
-Recovery is Steps 1-4 again. Re-importing overwrites the old file in place; no cleanup
-needed.
+**The re-auth signal.** Persistent sign-in after redirect/SSO settling returns
+`auth_required`; MFA/CAPTCHA returns `challenge_required`. Transport, parser and
+service failures are separate errors and preserve saved state.
 
 ## Troubleshooting
 
@@ -202,3 +194,28 @@ needed.
 | `None of the expected Amazon sign-in cookies are present` | Captured while signed out | Complete sign-in before pressing Enter |
 | Verify passes, then fails hours later | "Keep me signed in" was not ticked | Re-capture with it ticked |
 | `Chromium: NOT FOUND` | No browser on the host | See [RESOURCES.md](RESOURCES.md) |
+
+## Service-specific verification and recovery
+
+Reports and Amazon Ads authenticate independently. Choose the affected service explicitly:
+
+```bash
+npm run session:verify -- --service=reports
+npm run session:verify -- --service=ads
+npm run login:remote -- --service=ads
+```
+
+Default service is `reports`. Ads verification opens campaign management read-only and
+requires visible authenticated account controls; its public shell or hostname alone
+never proves authentication. No campaigns or account settings are changed.
+
+Normal redirects and client-side SSO get time to settle. Persistent sign-in, MFA or
+CAPTCHA needs human input. Parser, network and unrecognized-dashboard errors preserve
+saved state and do not request another login. Never automate CAPTCHA or MFA.
+
+Remote login first tries saved state. Successful silent recovery returns
+`{"status":"already_connected","service":"ads"}` without a desktop URL, including
+recovery after desktop creation. An `input_needed` result includes a URL only after
+worker readiness, desktop health and a public HTTP 200 check. If SSO finishes after
+publication, the browser stays open until disconnect or expiry; saved cookies and the
+session lock are released immediately after verified authentication.

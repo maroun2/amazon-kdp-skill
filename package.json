@@ -37,7 +37,8 @@
     "upload:print-content": "tsx scripts/upload-print-content.ts",
     "test:print-upload": "tsx --test scripts/test-print-upload.ts",
     "egress:verify": "tsx scripts/egress-verify.ts",
-    "test:session-safety": "tsx --test scripts/test-session-safety.ts"
+    "test:session-safety": "tsx --test scripts/test-session-safety.ts",
+    "test:auth-recovery": "tsx --test scripts/test-auth-recovery.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

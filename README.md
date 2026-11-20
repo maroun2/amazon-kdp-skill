@@ -80,6 +80,16 @@ npm run session:verify                                  # confirms it loaded and
 npm run browser:check                                   # confirms Chromium, no Amazon traffic
 ```
 
+Amazon Ads uses its own read-only verification and recovery route:
+
+```bash
+npm run session:verify -- --service=ads
+npm run login:remote -- --service=ads
+```
+
+Reports remain default. `already_connected` means silent recovery succeeded; no URL
+is returned. Only persistent sign-in, MFA or CAPTCHA requires a desktop handoff.
+
 Full instructions, cookie list, expiry behaviour and the re-auth signal:
 [docs/HEADLESS-LOGIN.md](docs/HEADLESS-LOGIN.md).
 

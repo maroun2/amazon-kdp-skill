@@ -14,13 +14,13 @@ Self-contained skill repo with a local Express + Playwright server. Amazon has *
 
 1. **Ensure setup**: `npm install`, copy `.env.example` → `.env` if missing.
 2. **Start the server** if not running: `npm run server:start` (background).
-3. **Check session** before any sync/update/download: `npm run status`.
+3. **Check session** before any sync/update/download: `npm run status` (KDP Reports). For Amazon Ads, use `npm run session:verify -- --service=ads`; Reports status cannot establish Ads authentication. Recover Ads with `npm run login:remote -- --service=ads`. Forward a desktop URL only for `input_needed`; `already_connected` requires no handoff.
 4. **Run all KDP tasks yourself** via npm scripts or the local REST API.
-5. **Only pause for the user** during Amazon login — they must complete sign-in (incl. MFA) in visible Chromium. On this headless VPS run `npm run login:remote`, send returned noVNC URL/password, then poll session verification. Use `docs/HEADLESS-LOGIN.md` import only as fallback.
+5. **Only pause for the user** when service-specific `login:remote` returns `input_needed`. Share its verified desktop URL for normal sign-in, CAPTCHA or MFA. `already_connected` means silent recovery succeeded and needs no user action. Verify same service after recovery. Use `docs/HEADLESS-LOGIN.md` import only as fallback.
 
 Session persists outside repo in `~/.config/amazon-kdp-skill/` with mode 0600.
 
-Before login or Amazon access, run `npm run egress:verify`. Configure owned SSH route per [docs/SSH-EGRESS.md](docs/SSH-EGRESS.md). No direct fallback. `egress_down`, `operation_busy`, `challenge_required` and `kdp` errors require their own fixes; request login only for `auth_required`. Every command for same account must share session directory. Successful operations refresh saved state; failed authentication or parsing preserves it. File uploads share 20-attempt rolling-hour cap, including uncertain transfers. Never promise permanent login or zero ban risk.
+Before login or Amazon access, run `npm run egress:verify`. Configure owned SSH route per [docs/SSH-EGRESS.md](docs/SSH-EGRESS.md). No direct fallback. `egress_down`, `operation_busy` and `kdp` errors require their own fixes. `auth_required` or `challenge_required` allows service-specific recovery; only `input_needed` asks user to act. Every command for same account must share session directory. Successful operations refresh saved state; failed authentication or parsing preserves it. File uploads share 20-attempt rolling-hour cap, including uncertain transfers. Never promise permanent login or zero ban risk.
 
 ## Sequential operations (required)
 

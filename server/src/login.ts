@@ -1,40 +1,52 @@
-import { KDP_API, KDP_ROYALTIES_PAGE } from './config.js'
 import { hasDisplay, launchKdpBrowser, NoDisplayError } from './browserLaunch.js'
 import { saveSession, withSessionOperation, sessionExists, sessionFilePath } from './session.js'
-import { KdpClientError } from './kdpClient.js'
-import { kdpFetchJson } from './kdpHttp.js'
+import { KdpAuthError, KdpChallengeError } from './kdpClient.js'
+import { authenticatedDashboard, verifyServicePage, type AmazonService } from './serviceSession.js'
+import type { Browser, Page } from 'playwright'
+import { pageAuthState } from './authState.js'
 
 let loginInProgress = false
 let loginError: string | null = null
 export function getLoginState() { return { loginInProgress, loginError } }
 
-/** User handles normal Amazon sign-in/MFA. Existing state survives failed login. */
+/** User alone handles credentials, CAPTCHA and MFA. Failed verification never saves. */
+export async function interactiveLogin(service: AmazonService = 'reports', hooks: {
+  inputNeeded?: (page: Page) => Promise<void>
+  connected?: () => Promise<void>
+} = {}): Promise<void> {
+  if (!hasDisplay()) throw new NoDisplayError()
+  let browser: Browser | undefined
+  try {
+    await withSessionOperation(async () => {
+      browser = await launchKdpBrowser({headless:false})
+      const context = await browser.newContext(await sessionExists() ? {storageState:sessionFilePath()} : {})
+      const page = await context.newPage()
+      try { await verifyServicePage(page, service) }
+      catch (error) {
+        if (!(error instanceof KdpAuthError || error instanceof KdpChallengeError)) throw error
+        await hooks.inputNeeded?.(page)
+      }
+      const deadline = Date.now() + 10 * 60 * 1000
+      while (Date.now() < deadline) {
+        if (await pageAuthState(page) === 'clear' && await authenticatedDashboard(page, service)) {
+          await saveSession(context)
+          return
+        }
+        await page.waitForTimeout(1500)
+      }
+      throw new Error('Sign-in timed out. Existing session preserved.')
+    })
+    // Desktop lifetime must not keep the shared cookie-operation lock.
+    await hooks.connected?.()
+  } finally { await browser?.close() }
+}
+
 export async function startInteractiveLogin(): Promise<void> {
   if (loginInProgress) throw new Error('Login already in progress.')
   if (!hasDisplay()) { loginError = new NoDisplayError().message; throw new NoDisplayError() }
   loginInProgress = true
   loginError = null
-  void withSessionOperation(async () => {
-    const browser = await launchKdpBrowser({ headless: false })
-    try {
-      const context = await browser.newContext(await sessionExists() ? { storageState: sessionFilePath() } : {})
-      const page = await context.newPage()
-      await page.goto(KDP_ROYALTIES_PAGE, { waitUntil: 'domcontentloaded' })
-      const deadline = Date.now() + 10 * 60 * 1000
-      while (Date.now() < deadline) {
-        if (new URL(page.url()).hostname === 'kdpreports.amazon.com' && page.url().includes('/reports/')) {
-          const html = await page.content()
-          if (html.includes('csrftoken":{"token":"')) {
-            const account = await kdpFetchJson<{ customerAccountInfoModel?: object }>(page, KDP_API.accountInfo)
-            if (!account?.customerAccountInfoModel) throw new KdpClientError('Login dashboard loaded but account response is unreadable. Existing session preserved.')
-            await saveSession(context)
-            return
-          }
-        }
-        await page.waitForTimeout(1500)
-      }
-      throw new Error('Sign-in timed out. Existing session preserved. Finish normal Amazon login and MFA before retrying.')
-    } finally { await browser.close() }
-  }).catch(error => { loginError = error instanceof Error ? error.message : 'Unexpected Amazon login error.' })
-    .finally(() => { loginInProgress = false })
+  void interactiveLogin().catch(error => {
+    loginError = error instanceof Error ? error.message : 'Unexpected Amazon login error.'
+  }).finally(() => { loginInProgress = false })
 }

@@ -20,7 +20,18 @@ npm run server:start   # background if not already listening on :3001
 npm run status
 ```
 
-`connected: true` means ready. `connected: false` with `code: auth_required` means normal Amazon login is required. `egress_down`, `operation_busy`, `challenge_required` and `kdp` errors do not establish expiry. Fix reported cause; preserve saved session. Before allocating desktop, run `npm run egress:verify`. Read [SSH egress](../../docs/SSH-EGRESS.md) for route setup and IP pin. No direct fallback.
+`status` checks KDP Reports only. For Amazon Ads, verify Ads directly without a
+Reports prerequisite or running server:
+
+```bash
+npm run egress:verify
+npm run session:verify -- --service=ads
+```
+
+Use `--service=reports` for Reports. `auth_required` allows saved-session recovery;
+it does not establish that manual sign-in is necessary. Transport, parser and
+service errors must retain their own error codes. Preserve saved session.
+Read [SSH egress](../../docs/SSH-EGRESS.md) for route setup and IP pin. No direct fallback.
 
 ## Sign in (agent-driven, machine with a display)
 
@@ -36,10 +47,18 @@ Session saved to `~/.config/amazon-kdp-skill/amazon-kdp.json` (mode 0600).
 `npm run login` fails fast here with `code: no_display`; do not retry it. When
 `remote-gui` is installed, use:
 
-1. Agent runs `npm run login:remote`.
-2. Send returned secret `url` to user; password is carried only in URL fragment.
-3. User signs in and completes MFA, waits for KDP to load, then closes tab.
-4. Agent polls `npm run session:verify` until valid.
+1. Agent runs `npm run login:remote -- --service=ads` for Ads or
+   `npm run login:remote -- --service=reports` for Reports.
+2. Read JSON `status`. `already_connected` means silent recovery succeeded;
+   continue without asking user to sign in. No desktop URL is returned.
+3. Only `input_needed` permits sharing returned secret `url`. Launcher verifies
+   worker readiness, desktop health and public HTTP 200, then checks for silent
+   recovery again before publishing. Never forward URLs from failures or unknown
+   statuses. Password is carried only in URL fragment.
+4. User alone completes credentials, CAPTCHA or MFA, then disconnects when
+   requested service dashboard loads. Published desktop stays available through
+   later automatic success; successful session is saved without retaining lock.
+5. Run `session:verify` with same `--service` after recovery or handoff.
 
 Desktop link expires after ten minutes if unopened. First disconnect removes
 remote access; login worker retains same browser long enough to save Playwright
@@ -68,7 +87,7 @@ Clears session cookies and local metadata cache.
 
 ## Errors
 
-- **`auth_required`** → Amazon requires sign-in; use remote login and normal MFA after healthy route check.
+- **`auth_required`** → Try service-specific remote recovery first; ask user only for `input_needed`.
 - **`egress_down`** → fix SSH/config/IP before login; never fall back to direct.
 - **`operation_busy`** → wait for current operation.
 - **`challenge_required`** → stop and hand off to user; no automated bypass.
