@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { interactiveLogin } from '../server/src/login.js'
 import { authenticatedDashboard, checkServiceSession, serviceFromArgs } from '../server/src/serviceSession.js'
 import { pageAuthState } from '../server/src/authState.js'
-import { KdpChallengeError } from '../server/src/kdpClient.js'
+import { KdpChallengeError, KdpUnverifiedError } from '../server/src/kdpClient.js'
 import { decideRemoteResult, keepPublishedDesktop } from '../server/src/remoteHandoff.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -34,6 +34,9 @@ async function worker() {
           if (await pageAuthState(page) === 'clear') {
             await state({status:'verifying'})
             if (await authenticatedDashboard(page, service)) return
+            // Clear of sign-in forms but still unproven (account chooser, marketplace
+            // picker, unusual prompt): the person must act, so keep the handoff open.
+            await state({status:'input_needed'})
           } else await state({status:'input_needed'})
           await pause(100)
         }
@@ -62,7 +65,7 @@ function desktop(action: string, args: string[] = []) {
 async function launcher() {
   // Only established input requirements permit desktop creation; transport/parser errors propagate.
   const preflight = await checkServiceSession(service).catch(error => {
-    if (error instanceof KdpChallengeError) return {connected:false}
+    if (error instanceof KdpChallengeError || error instanceof KdpUnverifiedError) return {connected:false}
     throw error
   })
   if (preflight.connected) { console.log(JSON.stringify({status:'already_connected', service})); return }

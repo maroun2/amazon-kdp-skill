@@ -25,6 +25,17 @@ export class KdpClientError extends Error {
   }
 }
 
+/** Service page loaded without a sign-in form but also without authenticated evidence
+ * (account chooser, marketplace picker, unusual re-auth prompt, public shell). Only the
+ * person can resolve it, so it routes to the desktop handoff like auth_required. */
+export class KdpUnverifiedError extends KdpClientError {
+  readonly code = 'input_needed'
+  constructor(service: string) {
+    super(`${service} dashboard lacks authenticated account evidence. Existing session preserved.`)
+    this.name = 'KdpUnverifiedError'
+  }
+}
+
 type PmrGenerateResponse = {
   url?: string
   status?: string
