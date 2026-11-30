@@ -1,0 +1,8 @@
+{
+  "name": "Example Book EN A+ 2026-11",
+  "asin": "B0EXAMPLE1",
+  "modules": [
+    { "type": "Standard Image Header With Text", "image": "/absolute/path/module-1.png", "alt": "Two children at a laptop beside the book cover.", "aiPeople": true },
+    { "type": "Standard Image Header With Text", "image": "/absolute/path/module-2.png", "alt": "An open copy of the book on a table.", "aiPeople": false }
+  ]
+}

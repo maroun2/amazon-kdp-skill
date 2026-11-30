@@ -1,0 +1,6 @@
+{
+  "store": "amazon.com",
+  "zip": "10001",
+  "asins": ["B0EXAMPLE1", "B0EXAMPLE2"],
+  "expect": { "title": "Example Book", "subtitle": "A Long Subtitle", "author": "Jane Example", "prices": { "B0EXAMPLE1": "16.99", "B0EXAMPLE2": "4.99" } }
+}

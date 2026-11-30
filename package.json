@@ -38,7 +38,21 @@
     "test:print-upload": "tsx --test scripts/test-print-upload.ts",
     "egress:verify": "tsx scripts/egress-verify.ts",
     "test:session-safety": "tsx --test scripts/test-session-safety.ts",
-    "test:auth-recovery": "tsx --test scripts/test-auth-recovery.ts"
+    "test:auth-recovery": "tsx --test scripts/test-auth-recovery.ts",
+    "ads:status": "tsx scripts/ads/ads-status.ts",
+    "ads:sp-auto-draft": "tsx scripts/ads/ads-sp-auto-draft.ts",
+    "ads:sp-auto-launch": "tsx scripts/ads/ads-sp-auto-launch.ts",
+    "ads:set-bids": "tsx scripts/ads/ads-set-bids.ts",
+    "kindle:status": "tsx scripts/kindle/kindle-status.ts",
+    "kindle:content": "tsx scripts/kindle/kindle-content.ts",
+    "kindle:pricing": "tsx scripts/kindle/kindle-pricing.ts",
+    "kindle:preview": "tsx scripts/kindle/kindle-preview.ts",
+    "kindle:publish": "tsx scripts/kindle/kindle-publish.ts",
+    "aplus:draft": "tsx scripts/aplus/aplus-draft.ts",
+    "aplus:preview": "tsx scripts/aplus/aplus-preview.ts",
+    "aplus:submit": "tsx scripts/aplus/aplus-submit.ts",
+    "listing:check": "tsx scripts/listing/listing-check.ts",
+    "test:commands": "tsx --test scripts/test-commands.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

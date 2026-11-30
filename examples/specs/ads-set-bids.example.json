@@ -1,0 +1,6 @@
+{
+  "entityId": "ENTITYEXAMPLE00",
+  "campaignId": "A00000000000EXAMPLE",
+  "allBids": "0.40",
+  "expectCurrent": { "allBids": "0.30" }
+}

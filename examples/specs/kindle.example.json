@@ -1,0 +1,13 @@
+{
+  "titleId": "EXAMPLE0001",
+  "manuscript": "/absolute/path/book.epub",
+  "cover": "/absolute/path/cover.jpg",
+  "aiContent": {
+    "text": { "amount": "Entire work, with extensive editing", "tools": ["ToolA"] },
+    "images": { "amount": "Many AI-generated images, with minimal or no editing", "tools": ["ToolB"] },
+    "translations": "None"
+  },
+  "drm": false,
+  "pricing": { "kdpSelect": false, "royalty": "70", "marketplace": "US", "territories": "worldwide", "prices": { "US": "4.99" } },
+  "preview": { "device": "Phone", "from": 1, "maxPages": 10, "scale": 2 }
+}
