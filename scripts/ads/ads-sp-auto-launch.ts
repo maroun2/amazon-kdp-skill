@@ -8,7 +8,7 @@
 import { CmdError, runCommand } from '../lib/command.js'
 import { onceStatus } from '../lib/once.js'
 import { bodyText } from '../lib/page.js'
-import { BILLING_PROMPT, fillSpAutoForm, openCreateForm, resolveEntity, validateSpAuto, verifySpAutoForm, type SpAutoSpec } from './ads-lib.js'
+import { BILLING_PROMPT, watchDuplicateName, fillSpAutoForm, openCreateForm, resolveEntity, validateSpAuto, verifySpAutoForm, type SpAutoSpec } from './ads-lib.js'
 import { readCampaignStatus } from './ads-read.js'
 
 await runCommand<SpAutoSpec>({
@@ -22,14 +22,17 @@ await runCommand<SpAutoSpec>({
     const once = `ads-launch:${entityId}:${spec.asin}:${spec.campaignName}`
     const prior = await onceStatus(once)
     if (prior) throw new CmdError('already_done', `"Launch campaign" was already pressed for this ASIN and name at ${prior.at}. Run ads:status instead.`)
+    const dup = watchDuplicateName(page)
     await openCreateForm(page, entityId, spec.draftId).catch(e => {
       if (spec.draftId && e.code === 'page_not_ready') throw new CmdError('draft_not_found', `Draft ${spec.draftId} did not open (launched or deleted?).`)
       throw e
     })
+    if (spec.draftId && !(await bodyText(page)).includes(spec.asin)) throw new CmdError('draft_not_found', `Draft ${spec.draftId} does not hold ${spec.asin} (launched, deleted or another draft). Nothing changed.`)
     const formatOnLoad = await page.locator('input[name=adFormatType][value=STANDARD_AD]').isChecked().catch(() => null)
     log({ draft: spec.draftId || null, standardAdOnLoad: formatOnLoad })
     await fillSpAutoForm(page, spec, log)
-    const verify = await verifySpAutoForm(page, spec)
+    await page.waitForTimeout(3000)  // let the name check answer
+    const verify = await verifySpAutoForm(page, spec, dup)
     await dump(dryRun ? 'prelaunch-dry-run' : 'prelaunch-form')
     if (!verify.ok) throw new CmdError('form_mismatch', `Pre-launch check failed: ${verify.failed.join(', ')}. Not launched.`, verify.checks)
     if (dryRun) return { entityId, draftId: spec.draftId || null, standardAdOnLoad: formatOnLoad, checks: verify.checks, wouldClick: 'Launch campaign' }

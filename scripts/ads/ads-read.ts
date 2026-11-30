@@ -10,12 +10,11 @@ import {
 export async function readCampaignStatus(ctx: Pick<Ctx<unknown>, 'page' | 'log' | 'dump'>, entityId: string, campaignId: string, adGroupIds: string[] = []) {
   const { page, log, dump } = ctx
   await open(page, campaignUrl(entityId, campaignId))
-  const text = await waitText(page, /Impressions[\s\S]*(Spend|Cost)/, 90_000, 'campaign page')
+  const text = await waitText(page, /Status:[\s\S]*(Total cost|Spend|Clicks)[\s\S]*Total: \d+/, 90_000, 'campaign page')
   await page.waitForTimeout(4000)
   const full = await bodyText(page)
   await dump('campaign', false)
-  const name = full.split('\n').map(s => s.trim()).find((l, i, a) => i > 0 && /Sponsored Products/.test(a[i + 1] ?? '') && l.length < 130) ?? null
-  const campaign = { campaignId, name, ...parseCampaignHeader(full) }
+  const campaign = { campaignId, ...parseCampaignHeader(full) }
   log({ campaign: campaign.status, budget: campaign.dailyBudget, textLength: text.length })
   const ids = adGroupIds.length ? adGroupIds : await adGroupIdsOn(page, campaignId)
   const adGroups = []

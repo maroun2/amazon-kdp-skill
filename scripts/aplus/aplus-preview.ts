@@ -5,8 +5,7 @@
  *   npm run aplus:preview -- spec.json [--out DIR]          spec: { "name": "…" }
  */
 import { CmdError, obj, runCommand, str } from '../lib/command.js'
-import { bodyText } from '../lib/page.js'
-import { findProject, previewImageCount } from './aplus-lib.js'
+import { afterLabel, deepText, findProject, previewImageCount, toggleDisabled } from './aplus-lib.js'
 
 await runCommand<{ name: string }>({
   name: 'aplus:preview', kind: 'read', browser: 'session', service: 'reports',
@@ -21,16 +20,15 @@ await runCommand<{ name: string }>({
     await page.waitForTimeout(9000)
     const desktop = await dump('preview-desktop')
     const images = await previewImageCount(page)
-    const t = await bodyText(page)
-    const applied = t.match(/Applied ASINs \((\d+)\)/)?.[1] ?? null
-    const asins = [...new Set((t.split('Applied ASINs')[1] ?? '').match(/\bB0[A-Z0-9]{8}\b/g) ?? [])]
-    const status = t.match(/Status\s*\n+\s*([^\n]+)/)?.[1] ?? p.status
-    const mobile = page.getByText('Mobile', { exact: true }).first()
+    const deep = await deepText(page)
+    const status = afterLabel(deep, 'Status', /^(Draft|Submitted|Approved|Rejected|Published|In review|Not approved|Approval pending|Needs action)$/) ?? p.status
+    const applied = afterLabel(deep, 'Applied ASINs', /^\d+$/)
+    const submitted = afterLabel(deep, 'Submitted On', /^\d{1,2}\/\d{1,2}\/\d{4}$/)
+    const mobileDisabled = await toggleDisabled(page, 'Mobile')
     let mobileShot: string | null = null
-    if ((await mobile.count()) && await mobile.isEnabled().catch(() => false)) {
-      const bb = await mobile.boundingBox()
-      if (bb) { await page.mouse.click(bb.x + bb.width / 2, bb.y + bb.height / 2); await page.waitForTimeout(5000); mobileShot = await dump('preview-mobile') }
+    if (mobileDisabled === false) {
+      await page.getByText('Mobile', { exact: true }).first().click(); await page.waitForTimeout(5000); mobileShot = await dump('preview-mobile')
     }
-    return { name: spec.name, listStatus: p.status, status, listRow: p.row, previewImages: images, appliedCount: applied ? Number(applied) : null, appliedAsins: asins, desktopShot: desktop, mobileShot: mobileShot ?? 'toggle disabled or missing' }
+    return { name: spec.name, listStatus: p.status, status, listRow: p.row, previewImages: images, appliedAsins: applied ? Number(applied) : null, submittedOn: submitted, desktopShot: desktop, mobileShot: mobileShot ?? (mobileDisabled ? 'Mobile toggle disabled' : 'Mobile toggle missing') }
   },
 })

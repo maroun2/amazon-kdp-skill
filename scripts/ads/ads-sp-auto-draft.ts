@@ -7,7 +7,7 @@
  */
 import { CmdError, runCommand } from '../lib/command.js'
 import { onceStatus } from '../lib/once.js'
-import { fillSpAutoForm, openCreateForm, resolveEntity, validateSpAuto, verifySpAutoForm, type SpAutoSpec } from './ads-lib.js'
+import { watchDuplicateName, fillSpAutoForm, openCreateForm, resolveEntity, validateSpAuto, verifySpAutoForm, type SpAutoSpec } from './ads-lib.js'
 
 await runCommand<SpAutoSpec>({
   name: 'ads:sp-auto-draft', kind: 'write', browser: 'session', service: 'ads',
@@ -23,9 +23,11 @@ await runCommand<SpAutoSpec>({
     const once = `ads-draft:${entityId}:${spec.asin}:${spec.campaignName}`
     const prior = await onceStatus(once)
     if (prior) throw new CmdError('already_done', `A draft for this ASIN and name was already saved at ${prior.at}. Use ads:sp-auto-launch with its draftId.`)
+    const dup = watchDuplicateName(page)
     await openCreateForm(page, entityId, '')
     await fillSpAutoForm(page, spec, log)
-    const verify = await verifySpAutoForm(page, spec)
+    await page.waitForTimeout(3000)  // let the name check answer
+    const verify = await verifySpAutoForm(page, spec, dup)
     await dump(dryRun ? 'form-filled-dry-run' : 'form-before-save')
     if (!verify.ok) throw new CmdError('form_mismatch', `Form does not match the spec: ${verify.failed.join(', ')}. Nothing saved.`, verify.checks)
     if (dryRun) return { entityId, checks: verify.checks, wouldClick: 'Save as draft' }

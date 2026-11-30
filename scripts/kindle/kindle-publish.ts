@@ -1,10 +1,11 @@
 /**
  * kindle:publish — publish a Kindle eBook once. Pre-checks the pricing page against spec.pricing
  * and the content page (manuscript processed, no alerts, DRM decided), then with --confirm presses
- * "Publish Your Kindle eBook" exactly once (once-ledger per title id) and reads the Bookshelf row.
+ * "Publish Your Kindle eBook" exactly once (once-ledger per title id and spec) and reads the Bookshelf row.
  * Dry run (default): pre-checks and button lookup only.
  *   npm run kindle:publish -- spec.json [--confirm] [--out DIR]
  */
+import { createHash } from 'node:crypto'
 import { CmdError, runCommand } from '../lib/command.js'
 import { onceStatus } from '../lib/once.js'
 import { bodyText, visibleAlerts } from '../lib/page.js'
@@ -20,9 +21,10 @@ await runCommand<KindleSpec>({
     return s
   },
   run: async ({ spec, page, dump, dryRun, commit, log }) => {
-    const once = `kindle-publish:${spec.titleId}`
+    // One publish per title and spec: a later republish (new price, new file) has a new key.
+    const once = `kindle-publish:${spec.titleId}:${createHash('sha256').update(JSON.stringify([spec.pricing, spec.drm, spec.manuscript])).digest('hex').slice(0, 12)}`
     const prior = await onceStatus(once)
-    if (prior) throw new CmdError('already_done', `Publish was already pressed for ${spec.titleId} at ${prior.at}. Run kindle:status.`)
+    if (prior) throw new CmdError('already_done', `Publish was already pressed for ${spec.titleId} with this spec at ${prior.at}. Run kindle:status.`)
     await openSetup(page, spec.titleId, 'content')
     const content = await readContent(page)
     await dump('precheck-content')

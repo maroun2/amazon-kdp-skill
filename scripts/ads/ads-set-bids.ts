@@ -22,7 +22,7 @@ await runCommand<BidsSpec>({
     let g = spec.adGroupId
     if (!g) {
       await open(page, campaignUrl(e, spec.campaignId))
-      await waitText(page, /Impressions/, 90_000, 'campaign page')
+      await waitText(page, /Status:[\s\S]*Total: \d+/, 90_000, 'campaign ad-group table')
       await page.waitForTimeout(3000)
       const ids = await adGroupIdsOn(page, spec.campaignId)
       if (ids.length !== 1) throw new CmdError('adgroup_ambiguous', `Campaign has ${ids.length} ad groups; put "adGroupId" in the spec.`, ids)
@@ -61,8 +61,9 @@ await runCommand<BidsSpec>({
     for (const [name, to] of Object.entries(spec.groups) as [GroupName, string][]) {
       if (before.groups[name] === to) continue
       await readTargeting()
-      const row = page.locator('[role=row], tr').filter({ hasText: name })
-      const button = row.getByRole('button', { name: /^\$\d+\.\d\d$/ })
+      const rows = await readTargetingRows(page)   // tags the row's bid button with data-kdp-row
+      if (rows.find(r => r.group === name)?.bid !== before.groups[name]) throw new CmdError('current_mismatch', `${name} changed since it was read.`)
+      const button = page.locator(`button[data-kdp-row="${name}"]`)
       const cell = await uniqueVisible(button).catch(err => { throw new CmdError('control_not_unique', `${name}: bid button: ${err.message}`) })
       await cell.click(); await page.waitForTimeout(1200)
       const input = await uniqueVisible(page.locator('input[id$=":input"][id*="cell-bid"], input[aria-label*="bid" i]:focus')).catch(err => { throw new CmdError('control_not_unique', `${name}: bid input: ${err.message}`) })

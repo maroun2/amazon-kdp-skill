@@ -16,12 +16,12 @@ npm run <command> -- /abs/spec.json [--confirm] [--out DIR]
 |---|---|
 | Write commands are dry runs by default | `--confirm` is required to save; `--dry-run --confirm` is refused; read commands refuse `--confirm` |
 | A dry run cannot click a save | every state-changing click goes through `commit()`, which throws in a dry run |
-| Never click twice | launch, publish, A+ draft save and A+ submit claim a key in `<session dir>/once.json` before the click; a claimed key refuses forever (read the state back instead) |
+| Never click twice | launch, publish, A+ draft save and A+ submit claim a key in `<session dir>/once.json` before the click; a claimed key refuses forever (read the state back instead). The Kindle publish key includes a hash of the pricing, DRM and manuscript, so a deliberate republish with a new spec gets a new key |
 | No guessing at controls | a commit needs exactly one visible, enabled control; anything else stops the run |
 | Dry runs and reads stay read-only | non-GET requests to KDP/Ads hosts are recorded; a save/submit-like one fails the run (`unexpected_write_request`) |
 | Read back after saving | every write re-opens the page and compares with the spec; a mismatch stops without retry |
 | Shared session lock | `operation_busy` waits 60 s and retries (30 min max); nothing is killed |
-| Session expiry | `auth_required` before any commit: browser and lock released, the silent SSO refresh that `login:remote` runs first is tried once, then the command retries. If that fails the result says to run `login:remote`; no handoff URL ever appears in a command result |
+| Session expiry | `auth_required` before any commit: browser and lock released, `login:remote` runs once and only its status word is kept. `already_connected` retries the command; `input_needed` stops the desktop it opened and the result says to run `login:remote` yourself. No handoff URL ever appears in a command result |
 | Memory | no browser starts below `KDP_MIN_AVAILABLE_MB` (default 400) available RAM |
 
 Exit codes: 0 ok, 1 failed (see `code`), 2 invalid spec.
@@ -49,13 +49,23 @@ Exit codes: 0 ok, 1 failed (see `code`), 2 invalid spec.
 - **Ads drafts** do not restore the ad format and keep no rules: `ads:sp-auto-launch` sets
   "Standard ad", unticks "Increase bids for high-traffic days" and re-enters every value in
   the launch session, then checks the whole form before the one click.
-- **Suggested bids and recommendations are never applied.** Bids come from the spec; rows are
-  matched by targeting-group name, not position.
+- **Suggested bids and recommendations are never applied.** Bids come from the spec. The
+  targeting grid freezes its name column, so each row's bid button is found by vertical
+  position next to the group name, never by index or from row text (which also holds the
+  suggested bid).
+- **Duplicate campaigns**: an old draft URL still opens after its campaign was launched, with
+  the product already added. The form's own name check (`/cb/create/duplicate-name`,
+  `{"isUnique":false}`) is a hard pre-launch check, and a draft that does not hold the spec's
+  ASIN stops as `draft_not_found`.
+- **Read-only POSTs on the Ads form** (name check, ad preview render) are allow-listed by exact
+  path; any other save-like request in a dry run fails it.
+- **Ad group ids** appear as `A0…` and as plain numbers; both are accepted.
 - **Placements**: the campaign Settings tab shows 0; the Bid adjustments tab holds the real
   values, so `ads:status` reads placements there.
 - **Billing, payment or agreement prompts** stop the run; nothing accepts them.
-- **Kindle DRM** cannot be changed after publishing; every DRM change carries the warning and a
-  locked DRM control is reported (`drm_locked`), never forced.
+- **Kindle DRM** cannot be changed after publishing. KDP leaves the radios enabled on a live
+  title, so a DRM change is refused from the Bookshelf status (`drm_locked`); every DRM change
+  carries the warning.
 - **Kindle layout** is judged only in KDP's online previewer (`kindle:preview`, Phone view);
   the previewer's "encountered a problem" overlay is handled by reload + resume.
 - **A+ alt text** is capped at 100 characters by the editor; longer text is refused before any
@@ -64,4 +74,8 @@ Exit codes: 0 ok, 1 failed (see `code`), 2 invalid spec.
   browser over the owned egress route. Logged-out pages say "Sign in to see customer
   reviews" (reported as `reviewsSection: hidden_logged_out`, never as 0 reviews). A robot
   check is reported as `blocked`, never as "not orderable". A+ loads lazily; the page is
-  scrolled before reading.
+  scrolled before reading, and the A+ block is the placeholder that holds images (an empty
+  brand-story block comes first).
+- **A+ content manager** renders names and header values inside shadow DOM: rows are found
+  with Playwright locators and values from shadow-piercing text. Only the first list page
+  (newest 10) is searched.

@@ -18,6 +18,8 @@ import { bodyText, clickLabel, inputAfter, open, waitText, xpathString } from '.
 
 export const ADS = 'https://advertising.amazon.com'
 export const ID_RE = /^A[0-9A-Z]{10,30}$/
+/** Ad group ids appear both as A0… and as plain numbers in campaign-manager links. */
+export const AG_ID_RE = /^(A[0-9A-Z]{10,30}|\d{6,20})$/
 export const ENTITY_RE = /^ENTITY[0-9A-Z]{6,30}$/
 export const GROUPS = ['Close match', 'Loose match', 'Substitutes', 'Complements'] as const
 export type GroupName = typeof GROUPS[number]
@@ -118,7 +120,7 @@ export function validateBids(raw: unknown): BidsSpec {
   return {
     entityId: str(o, 'entityId', ENTITY_RE, true),
     campaignId: str(o, 'campaignId', ID_RE),
-    adGroupId: str(o, 'adGroupId', ID_RE, true),
+    adGroupId: str(o, 'adGroupId', AG_ID_RE, true),
     defaultBid, groups,
     expectCurrent: { defaultBid: e.defaultBid !== undefined ? moneyIn(e.defaultBid, 'expectCurrent.defaultBid', 0.02, 10) : (eAll || undefined), groups: eg },
   }
@@ -130,26 +132,35 @@ export const toMoney = (s: string | null | undefined) => {
   return m ? Number(m[1]).toFixed(2) : null
 }
 
-/** "Impressions\n1\nClicks\n0..." -> first value after each known metric label. */
+/** "Clicks\n0\nView details\nTotal cost\n$0.00..." -> first value after each known metric label. */
 export function parseMetrics(text: string): Record<string, string> {
-  const labels = ['Impressions', 'Clicks', 'CTR', 'Spend', 'Cost', 'CPC', 'Orders', 'Purchases', 'Sales', 'ACOS', 'ROAS', 'Units sold', 'Kindle Edition Normalized Pages (KENP) read']
+  const labels = ['Impressions', 'Clicks', 'CTR', 'Spend', 'Total cost', 'Cost', 'CPC', 'Orders', 'Purchases', 'Purchase rate', 'Sales', 'ACOS', 'ROAS', 'Units sold', 'KENP read']
   const out: Record<string, string> = {}
   for (const l of labels) {
-    const m = text.match(new RegExp(`(?:^|\\n)${l.replace(/[()]/g, '\\$&')}\\s*\\n\\s*([-–$€£]?[\\d.,]+%?|-|–)(?:\\n|$)`))
+    const m = text.match(new RegExp(`(?:^|\\n)${l}\\s*\\n\\s*([-–$€£]?[\\d.,]+%?|-|–)(?:\\n|$)`))
     if (m) out[l] = m[1]
   }
   return out
 }
 
+/** Campaign header ("Status:Delivering", "Budget:$10.15 Daily", …) plus summary metrics. */
 export function parseCampaignHeader(text: string) {
-  const status = text.match(/(?:^|\n)(?:Status\s*\n\s*)?(Delivering|Paused|Out of budget|Ended|Scheduled|Archived|Incomplete|Not delivering|Pending review|Rejected|Payment failure)(?:\n|$)/)?.[1] ?? null
-  const budget = text.match(/\$\s?([\d,]+\.\d\d)\s*[-–]\s*Daily/i)?.[1] ?? text.match(/Daily budget\s*\n\s*\$?\s?([\d,]+\.\d\d)/i)?.[1] ?? null
-  const strategy = text.match(/Dynamic bid(?:s|ding)\s*[-(]\s*(down only|up and down)\)?|Fixed bids/i)?.[0] ?? null
-  const schedule = text.match(/([A-Z][a-z]{2} \d{1,2}, \d{4})\s*[-–]\s*(No end date|[A-Z][a-z]{2} \d{1,2}, \d{4})/)
-  const dateRange = text.match(/(?:Date range|Last \d+ days|Year to date)[^\n]*\n?[^\n]*?([A-Z][a-z]{2} \d{1,2}(?:, \d{4})?\s*[-–]\s*[A-Z][a-z]{2} \d{1,2}, \d{4})/)?.[1] ?? null
-  const targeting = /Automatic targeting/i.test(text) ? 'automatic' : /Manual targeting/i.test(text) ? 'manual' : null
-  return { status, dailyBudget: budget ? toMoney(budget) : null, biddingStrategy: strategy, targeting,
-    schedule: schedule ? { start: schedule[1], end: schedule[2] } : null, reportingRange: dateRange, metrics: parseMetrics(text) }
+  const field = (label: string) => text.match(new RegExp(`(?:^|\\n)${label}:\\s*([^\\n]+)`))?.[1]?.trim() ?? null
+  const type = field('Type')
+  const budget = field('Budget') ?? text.match(/\$\s?([\d,]+\.\d\d)\s*[-–]?\s*Daily/i)?.[0] ?? null
+  const schedule = (field('Schedule') ?? '').match(/^([A-Z][a-z]{2} \d{1,2}, \d{4})\s*[-–]\s*(No end date|[A-Z][a-z]{2} \d{1,2}, \d{4})/)
+  const range = text.match(/Date range\s*\n+\s*([^\n]+)/)?.[1]?.trim() ?? null
+  return {
+    name: field('Campaign'),
+    status: field('Status'),
+    type,
+    targeting: /Automatic targeting/i.test(type ?? '') ? 'automatic' : /Manual targeting/i.test(type ?? '') ? 'manual' : null,
+    country: field('Country'),
+    dailyBudget: budget && /daily/i.test(budget) ? toMoney(budget) : null,
+    schedule: schedule ? { start: schedule[1], end: schedule[2] } : null,
+    reportingRange: range,
+    metrics: parseMetrics(text),
+  }
 }
 
 /** Placement percentages from the Bid adjustments tab text (labels followed by "10%" or "+10%"). */
@@ -167,33 +178,32 @@ export function parsePlacementsText(text: string): Partial<Record<keyof typeof P
 export const STATES = /(Delivering|Paused|Enabled|Archived|Pending review|Ineligible|Not delivering|Rejected|Approved|Out of budget)/
 
 // ---------- DOM readers ----------
-/** Targeting rows found by group name; bid read from that row's bid button, never by row index. */
-export async function readTargetingRows(page: Page): Promise<Array<{ group: string; bid: string | null; state: string | null; rowText: string }>> {
-  return page.evaluate(({ groups }) => {
-    const leaves = Array.from(document.querySelectorAll('body *')).filter(e => e.children.length === 0 && groups.includes((e.textContent || '').trim()))
-    const out: Array<{ group: string; bid: string | null; state: string | null; rowText: string }> = []
-    const seen = new Set<string>()
-    for (const leaf of leaves) {
-      const group = (leaf.textContent || '').trim()
-      if (seen.has(group)) continue
-      let row: HTMLElement | null = leaf as HTMLElement
-      for (let k = 0; k < 14 && row; k++) {
-        row = row.parentElement
-        if (!row) break
-        const t = row.innerText || ''
-        const otherGroups = groups.filter(g => g !== group && t.includes(g))
-        if (otherGroups.length) { row = null; break }
-        if (/\$\d+\.\d\d/.test(t) && (row.getAttribute('role') === 'row' || row.querySelector('button') || /cell|row/i.test(row.className))) break
-      }
-      if (!row) continue
-      const t = row.innerText.replace(/\s+/g, ' ').trim()
-      const btn = Array.from(row.querySelectorAll('button')).map(b => (b as HTMLElement).innerText.trim()).find(x => /^\$\d+\.\d\d$/.test(x))
-      const state = t.match(/(Delivering|Paused|Enabled|Archived|Not delivering|Ineligible)/)?.[1] ?? null
-      seen.add(group)
-      out.push({ group, bid: btn ? btn.replace('$', '') : (t.match(/\$(\d+\.\d\d)/)?.[1] ?? null), state, rowText: t.slice(0, 300) })
+/**
+ * Targeting rows found by group name. The grid freezes the name column, so a row's cells are
+ * matched by vertical position, never by index, and the bid is read only from the row's bid
+ * button (the suggested bid is plain text in the same row and is never used). Each matched bid
+ * button is tagged data-kdp-row="<group>" so ads:set-bids clicks exactly that one.
+ */
+export async function readTargetingRows(page: Page): Promise<Array<{ group: string; bid: string | null; state: string | null; suggested: string | null }>> {
+  return page.evaluate(`((groups) => {
+    const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? r : null }
+    const mid = (r) => r.y + r.height / 2
+    const leaves = Array.from(document.querySelectorAll('body *')).filter(e => e.children.length === 0 && vis(e))
+    const buttons = Array.from(document.querySelectorAll('button')).filter(b => /^\\$\\d+\\.\\d\\d$/.test(b.innerText.trim()) && vis(b))
+    const out = []
+    for (const g of groups) {
+      const name = leaves.find(e => (e.textContent || '').trim() === g)
+      if (!name) continue
+      const y = mid(name.getBoundingClientRect())
+      const same = (e) => Math.abs(mid(e.getBoundingClientRect()) - y) < 14
+      const bids = buttons.filter(same)
+      const state = leaves.filter(same).map(e => (e.textContent || '').trim()).find(t => /^(Delivering|Paused|Enabled|Archived|Not delivering|Ineligible)$/.test(t)) || null
+      const money = leaves.filter(same).filter(e => !e.closest('button')).map(e => (e.textContent || '').trim()).filter(t => /^\\$\\d+\\.\\d\\d$/.test(t))
+      if (bids.length === 1) bids[0].setAttribute('data-kdp-row', g)
+      out.push({ group: g, bid: bids.length === 1 ? bids[0].innerText.trim().slice(1) : null, state, suggested: money[0] ? money[0].slice(1) : null })
     }
     return out
-  }, { groups: [...GROUPS] as string[] })
+  })(${JSON.stringify([...GROUPS])})`)
 }
 
 export async function readDefaultBid(page: Page): Promise<string | null> {
@@ -222,9 +232,11 @@ export async function readPlacements(page: Page, e: string, c: string) {
 }
 
 export async function adGroupIdsOn(page: Page, campaignId: string): Promise<string[]> {
-  const hrefs: string[] = await page.$$eval('a', els => els.map(e => (e as HTMLAnchorElement).href)).catch(() => [])
+  // The ad-group table's name links first; other links on the page may use a second id form.
+  const table: string[] = await page.$$eval('a[data-e2e-id$="cell-adGroupName:link"]', els => els.map(e => (e as HTMLAnchorElement).href)).catch(() => [])
+  const hrefs: string[] = table.length ? table : await page.$$eval('a', els => els.map(e => (e as HTMLAnchorElement).href)).catch(() => [])
   const ids = new Set<string>()
-  for (const h of hrefs) { const m = h.match(new RegExp(`campaigns/${campaignId}/ad-groups/(A[0-9A-Z]+)`)); if (m) ids.add(m[1]) }
+  for (const h of hrefs) { const m = h.match(new RegExp(`campaigns/${campaignId}/ad-groups/([0-9A-Z]{6,30})(?:[/?]|$)`)); if (m) ids.add(m[1]) }
   return [...ids]
 }
 
@@ -246,11 +258,13 @@ async function setInput(page: Page, label: string, value: string): Promise<boole
 export async function fillSpAutoForm(page: Page, spec: SpAutoSpec, log: (o: Record<string, unknown>) => void): Promise<void> {
   log({ standardAd: await clickLabel(page, 'Standard ad') })
   await page.waitForTimeout(1500)
-  let t = await bodyText(page)
   const productCount = () => bodyText(page).then(x => x.match(/(\d+) products?\b/)?.[1] ?? null)
+  const search = page.getByPlaceholder(/Search by book title or ASIN/i).first()
+  // The products panel renders "Loading" for a while after the rest of the form (a draft fills it late).
+  await search.waitFor({ state: 'visible', timeout: 90_000 }).catch(() => { throw new CmdError('form_changed', 'Product search box did not appear on the create form.') })
+  await page.waitForTimeout(4000)
+  let t = await bodyText(page)
   if (!(t.includes(spec.asin) && (await productCount()) === '1')) {
-    const search = page.getByPlaceholder(/Search by book title or ASIN/i).first()
-    if (!(await search.count())) throw new CmdError('form_changed', 'Product search box not found on the create form.')
     await search.fill(spec.asin); await search.press('Enter'); await page.waitForTimeout(6000)
     t = await bodyText(page)
     const results = (t.split(/Search by book title or ASIN/i)[1] || '').slice(0, 1500)
@@ -259,8 +273,11 @@ export async function fillSpAutoForm(page: Page, spec: SpAutoSpec, log: (o: Reco
     const add = page.getByRole('button', { name: /^Add$/ })
     const enabled = []
     for (let i = 0; i < await add.count(); i++) if (await add.nth(i).isVisible() && await add.nth(i).isEnabled()) enabled.push(add.nth(i))
-    if (enabled.length !== 1) throw new CmdError('control_not_unique', `Expected one "Add" button for the searched ASIN, found ${enabled.length}.`)
-    await enabled[0].click(); await page.waitForTimeout(3000)
+    const alreadyAdded = new RegExp(`ASIN:\\s*${spec.asin}\\s*\\n+\\s*Added\\b`).test(results)
+    if (!alreadyAdded) {
+      if (enabled.length !== 1) throw new CmdError('control_not_unique', `Expected one "Add" button for the searched ASIN, found ${enabled.length}.`)
+      await enabled[0].click(); await page.waitForTimeout(3000)
+    }
   }
   if ((await productCount()) !== '1') throw new CmdError('product_count', 'Form does not hold exactly one product.')
   await clickLabel(page, 'Automatic targeting'); await clickLabel(page, 'Set default bid')
@@ -278,8 +295,9 @@ export async function fillSpAutoForm(page: Page, spec: SpAutoSpec, log: (o: Reco
   await page.waitForTimeout(2500)
 }
 
-/** Every setting read back from the form; ok only when all match the spec. */
-export async function verifySpAutoForm(page: Page, spec: SpAutoSpec) {
+/** Every setting read back from the form; ok only when all match the spec. `dup` is the
+ * watchDuplicateName getter: the name must have been checked by Amazon and found unique. */
+export async function verifySpAutoForm(page: Page, spec: SpAutoSpec, dup: () => Array<{ status: number; body: string }>) {
   const t = await bodyText(page)
   const vals = await formValues(page)
   const checked = (sel: string) => page.locator(sel).isChecked().catch(() => false)
@@ -306,9 +324,26 @@ export async function verifySpAutoForm(page: Page, spec: SpAutoSpec) {
     ruleOff: (await rule.count()) ? !(await rule.first().isChecked()) : !vals.some(v => v.type === 'checkbox' && v.value === 'true' && /schedule|high-traffic/i.test(v.label || '')),
     noExtraCountries: vals.filter(v => v.type === 'checkbox' && v.value === 'true' && /Include|Canada|Kingdom|France|Germany|Italy|Spain|Mexico|additional countr/i.test(v.label || '')).length === 0,
     noBillingPrompt: !BILLING_PROMPT.test(t),
+    uniqueName: uniqueNameAnswer(dup()) === true,
   }
   const failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k)
   return { ok: failed.length === 0, failed, checks, values: vals }
+}
+
+/** Records the answers of the form's own campaign-name uniqueness check (POST /cb/create/duplicate-name). */
+export function watchDuplicateName(page: Page): () => Array<{ status: number; body: string }> {
+  const seen: Array<{ status: number; body: string }> = []
+  page.on('response', async r => {
+    if (r.request().method() === 'POST' && new URL(r.url()).pathname === '/cb/create/duplicate-name')
+      seen.push({ status: r.status(), body: (await r.text().catch(() => '')).slice(0, 400) })
+  })
+  return () => seen
+}
+
+/** true/false from the last duplicate-name answer; null when Amazon never answered. */
+export function uniqueNameAnswer(seen: Array<{ status: number; body: string }>): boolean | null {
+  for (let i = seen.length - 1; i >= 0; i--) { const m = seen[i].body.match(/"isUnique"\s*:\s*(true|false)/); if (m) return m[1] === 'true' }
+  return null
 }
 
 export async function openCreateForm(page: Page, entityId: string, draftId: string): Promise<void> {

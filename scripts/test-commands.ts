@@ -5,10 +5,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { classifyRequest, decideMode, makeCommitter, parseFlags } from './lib/command.js'
+import { classifyRequest, decideMode, makeCommitter, parseFlags, recoveryStatus } from './lib/command.js'
 import { claimOnce, onceStatus } from './lib/once.js'
-import { imageSize, validateAplus } from './aplus/aplus-lib.js'
-import { parseCampaignHeader, parseMetrics, parsePlacementsText, validateBids, validateSpAuto } from './ads/ads-lib.js'
+import { afterLabel, imageSize, validateAplus } from './aplus/aplus-lib.js'
+import { parseCampaignHeader, parseMetrics, parsePlacementsText, uniqueNameAnswer, validateBids, validateSpAuto } from './ads/ads-lib.js'
 import { pricingDiff, validateKindle, type PricingState } from './kindle/kindle-lib.js'
 import { interpretListing, parseAuthors, splitTitle, validateListingSpec, type RawListing } from './listing/listing-lib.js'
 
@@ -46,12 +46,21 @@ test('commit gate: refuses in a dry run, claims once-key before the click, never
   assert.deepEqual(committed, ['Publish'])
 })
 
+test('session recovery keeps only the login:remote status word, never its URL', () => {
+  const out = JSON.stringify({ status: 'input_needed', service: 'ads', url: 'https://desktop.example/vnc.html#secret', expires_at: 'x' }, null, 2)
+  assert.equal(recoveryStatus(out), 'input_needed')
+  assert.equal(recoveryStatus('{"status":"already_connected","service":"reports"}'), 'already_connected')
+  assert.equal(recoveryStatus('garbage'), null)
+})
+
 test('request audit flags save/submit on KDP and Ads hosts, ignores GET and telemetry', () => {
   assert.equal(classifyRequest('GET', 'https://kdp.amazon.com/en_US/title-setup/kindle/X/save'), null)
   assert.equal(classifyRequest('POST', 'https://kdp.amazon.com/en_US/title-setup/kindle/X/save')?.suspicious, true)
   assert.equal(classifyRequest('POST', 'https://advertising.amazon.com/a9g-api-gateway/atlas/submit')?.suspicious, true)
   assert.equal(classifyRequest('POST', 'https://advertising.amazon.com/unagi/metrics/update')?.suspicious, false)
   assert.equal(classifyRequest('POST', 'https://www.amazon.com/portal-migration/hz/glow/address-change'), null)
+  assert.equal(classifyRequest('POST', 'https://advertising.amazon.com/cb/create/duplicate-name')?.suspicious, false)
+  assert.equal(classifyRequest('POST', 'https://advertising.amazon.com/cb/create/campaign')?.suspicious, true)
 })
 
 test('A+ spec: alt text over 100 characters is refused, image size checked', () => {
@@ -64,6 +73,7 @@ test('A+ spec: alt text over 100 characters is refused, image size checked', () 
   assert.throws(() => validateAplus(mod({ image: small })), /600x300/)
   assert.throws(() => validateAplus(mod({ aiPeople: undefined })), /aiPeople/)
   assert.throws(() => validateAplus({ name: 'x', modules: Array(6).fill(mod({}).modules[0]) }), /1-5/)
+  assert.equal(afterLabel('Content Type\nEMC\nStatus\nApproved\nApplied ASINs\n1\nSubmitted On\n11/28/2026', 'Applied ASINs', /^\d+$/), '1')
   const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0x02, 0x58, 0x03, 0xca, 3, 0, 0, 0])
   assert.deepEqual(imageSize(jpeg), { width: 970, height: 600, type: 'jpeg' })
 })
@@ -83,11 +93,14 @@ test('Ads spec: only automatic, standard ad, down-only; allBids expands to all f
 })
 
 test('Ads parsers: campaign header, metrics, placements from Bid adjustments text', () => {
-  const text = 'auto example\nSponsored Products - Automatic targeting\nStatus\nDelivering\nBudget\n$10.15 - Daily\nDynamic bids - down only\nSchedule\nNov 28, 2026 - No end date\nImpressions\n1\nClicks\n0\nSpend\n$0.00\nOrders\n0\nACOS\n-\n'
+  const text = 'All Campaigns\nCampaign:auto example\nStatus:Delivering\nType:Sponsored Products - Automatic targeting\nCountry:United States\nSchedule:Nov 28, 2026 - No end date\nBudget:$10.15 Daily\nAd groups\nBid adjustments\nDate range\n\nNov 23 - Nov 29, 2026\n\nClicks\n0\nView details\nPurchases\n0\nView details\nPurchase rate\n0%\nView details\nSales\n$0.00\nView details\nCPC\n-\nView details\nTotal cost\n$0.00\n'
   const h = parseCampaignHeader(text)
-  assert.equal(h.status, 'Delivering'); assert.equal(h.dailyBudget, '10.15'); assert.equal(h.targeting, 'automatic')
-  assert.deepEqual(h.schedule, { start: 'Nov 28, 2026', end: 'No end date' })
-  assert.deepEqual(parseMetrics(text), { Impressions: '1', Clicks: '0', Spend: '$0.00', Orders: '0', ACOS: '-' })
+  assert.equal(h.name, 'auto example'); assert.equal(h.status, 'Delivering'); assert.equal(h.dailyBudget, '10.15'); assert.equal(h.targeting, 'automatic'); assert.equal(h.country, 'United States')
+  assert.deepEqual(h.schedule, { start: 'Nov 28, 2026', end: 'No end date' }); assert.equal(h.reportingRange, 'Nov 23 - Nov 29, 2026')
+  assert.deepEqual(parseMetrics(text), { Clicks: '0', 'Total cost': '$0.00', CPC: '-', Purchases: '0', 'Purchase rate': '0%', Sales: '$0.00' })
+  assert.equal(uniqueNameAnswer([{ status: 200, body: '{"isUnique":false}' }]), false)
+  assert.equal(uniqueNameAnswer([{ status: 200, body: '{"isUnique":false}' }, { status: 200, body: '{"isUnique":true}' }]), true)
+  assert.equal(uniqueNameAnswer([]), null)
   assert.deepEqual(parsePlacementsText('Placements\nTop of search (first page)\n10%\nRest of search\n0%\nProduct pages\n0%'), { topOfSearch: 10, restOfSearch: 0, productPages: 0 })
 })
 

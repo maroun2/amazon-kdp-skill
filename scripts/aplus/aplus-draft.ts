@@ -8,7 +8,7 @@
  */
 import { CmdError, runCommand } from '../lib/command.js'
 import { onceStatus } from '../lib/once.js'
-import { addModule, CONTENT_MANAGER, errorText, findProject, validateAplus, type AplusSpec } from './aplus-lib.js'
+import { addModule, CONTENT_MANAGER, errorText, findProject, toggleDisabled, validateAplus, type AplusSpec } from './aplus-lib.js'
 import { open } from '../lib/page.js'
 
 await runCommand<AplusSpec>({
@@ -36,9 +36,8 @@ await runCommand<AplusSpec>({
     await dump('editor-filled')
     await page.getByText('Preview', { exact: true }).first().click(); await page.waitForTimeout(6000)
     await dump('preview-desktop')
-    const mobile = page.getByText(/^Mobile$/).first()
-    const mobileEnabled = (await mobile.count()) > 0 && await mobile.isEnabled().catch(() => false)
-    if (mobileEnabled) { await mobile.click(); await page.waitForTimeout(5000); await dump('preview-mobile') }
+    const mobileEnabled = (await toggleDisabled(page, 'Mobile')) === false
+    if (mobileEnabled) { await page.getByText('Mobile', { exact: true }).first().click(); await page.waitForTimeout(5000); await dump('preview-mobile') }
     await page.getByText('Editor', { exact: true }).first().click().catch(() => {}); await page.waitForTimeout(2000)
     const saved = page.waitForResponse(r => ['POST', 'PUT'].includes(r.request().method()) && /aplus/i.test(r.url()), { timeout: 30_000 }).catch(() => null)
     await commit('Save as draft (A+)', page.getByRole('button', { name: 'Save as draft', exact: true }), { once })

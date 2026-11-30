@@ -62,16 +62,33 @@ export function validateAplus(raw: unknown): AplusSpec {
   return { name, asin: str(o, 'asin', ASIN_RE, true), modules }
 }
 
-/** Content-manager list row for a project name: status text and the row text. */
+/**
+ * Content-manager list row for a project name. Names render inside shadow DOM (absent from
+ * innerText), so the row is found with Playwright locators and its status by vertical position.
+ * Only the first list page (newest 10) is searched.
+ */
 export async function findProject(page: Page, name: string) {
   await open(page, CONTENT_MANAGER)
   await page.waitForTimeout(10_000)
-  const t = await bodyText(page)
-  const i = t.indexOf(name)
-  if (i < 0) return { found: false as const, listText: t.slice(0, 1500) }
-  const row = t.slice(i, i + 400).split('\n').slice(0, 12).join(' | ')
-  const status = row.match(/\b(Draft|Submitted|Approved|Rejected|Published|In review|Not approved|Approval pending)\b/)?.[1] ?? null
-  return { found: true as const, row, status }
+  const hit = page.getByText(name, { exact: true })
+  if (!(await hit.count())) {
+    const t = await bodyText(page)
+    return { found: false as const, note: /Page 1 of [2-9]/.test(t) ? 'not on the first list page (newest 10)' : 'not in the list' }
+  }
+  const box = await hit.first().boundingBox()
+  const statuses = page.getByText(/^(Draft|Submitted|Approved|Rejected|Published|In review|Not approved|Approval pending|Needs action)$/)
+  let status: string | null = null
+  for (let i = 0; i < await statuses.count(); i++) {
+    const bb = await statuses.nth(i).boundingBox()
+    if (box && bb && Math.abs((bb.y + bb.height / 2) - (box.y + box.height / 2)) < 14) { status = (await statuses.nth(i).innerText()).trim(); break }
+  }
+  const dates = page.getByText(/^\d{1,2}\/\d{1,2}\/\d{4}$/)
+  let modified: string | null = null
+  for (let i = 0; i < await dates.count(); i++) {
+    const bb = await dates.nth(i).boundingBox()
+    if (box && bb && Math.abs((bb.y + bb.height / 2) - (box.y + box.height / 2)) < 14) { modified = (await dates.nth(i).innerText()).trim(); break }
+  }
+  return { found: true as const, status, modified, row: `${name} | ${modified ?? '?'} | ${status ?? '?'}` }
 }
 
 export async function errorText(page: Page): Promise<string> {
@@ -144,4 +161,41 @@ export async function previewImageCount(page: Page): Promise<number> {
   let n = 0
   for (const f of page.frames()) n += (await f.evaluate(() => Array.from(document.querySelectorAll('img')).filter(i => i.naturalWidth >= 900 || (/aplus|media-amazon|cloudfront/.test(i.src) && i.naturalWidth >= 300)).length).catch(() => 0)) as number
   return n
+}
+
+/** The Mobile preview toggle renders greyed out (disabled) on some projects. */
+export async function toggleDisabled(page: Page, text: string): Promise<boolean | null> {
+  const t = page.getByText(text, { exact: true }).first()
+  if (!(await t.count())) return null
+  return t.evaluate(e => {
+    for (let x: Element | null = e; x; x = x.parentElement || ((x.getRootNode() as ShadowRoot).host ?? null)) {
+      if (x.hasAttribute('disabled') || x.getAttribute('aria-disabled') === 'true') return true
+      if (getComputedStyle(x).pointerEvents === 'none') return true
+      if (x.tagName === 'BODY') break
+    }
+    return false
+  })
+}
+
+/** Page text including open shadow roots (the A+ pages render their values inside web components). */
+export async function deepText(page: Page): Promise<string> {
+  return page.evaluate(`(() => {
+    const out = []
+    const walk = (n) => {
+      if (n.nodeType === 3) { const t = n.textContent.trim(); if (t) out.push(t); return }
+      if (n.nodeType !== 1 && n.nodeType !== 11) return
+      if (n.nodeType === 1 && /^(SCRIPT|STYLE|NOSCRIPT)$/.test(n.tagName)) return
+      if (n.shadowRoot) walk(n.shadowRoot)
+      for (const c of n.childNodes) walk(c)
+    }
+    walk(document.body)
+    return out.join('\\n')
+  })()`) as Promise<string>
+}
+
+/** First value after a label line in deep text. */
+export function afterLabel(text: string, label: string, value: RegExp): string | null {
+  const lines = text.split('\n')
+  for (let i = 0; i < lines.length; i++) if (lines[i] === label) for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) if (value.test(lines[j])) return lines[j]
+  return null
 }

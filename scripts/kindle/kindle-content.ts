@@ -12,7 +12,7 @@ import { kdpThrottle } from '../../server/src/kdpRateLimit.js'
 import { CmdError, runCommand } from '../lib/command.js'
 import { bodyText, section } from '../lib/page.js'
 import type { Page } from 'playwright'
-import { DRM_WARNING, openSetup, readContent, validateKindle, type KindleSpec } from './kindle-lib.js'
+import { DRM_WARNING, openSetup, readBookshelfRow, readContent, validateKindle, type KindleSpec } from './kindle-lib.js'
 
 async function fillAi(page: Page, ai: NonNullable<KindleSpec['ai']>) {
   if (ai === 'none') { await page.getByRole('radio', { name: 'No', exact: true }).first().click({ force: true }); return }
@@ -61,6 +61,12 @@ await runCommand<KindleSpec>({
       warnings.push(DRM_WARNING)
       const want = spec.drm ? 'on' : 'off'
       if (before.drmLocked && before.drm !== want) throw new CmdError('drm_locked', `DRM is ${before.drm} and locked (title published). It cannot be changed.`)
+      if (before.drm !== want) {
+        // KDP leaves the radios enabled on a published title; the Bookshelf status decides.
+        const shelf = await readBookshelfRow(page, spec.titleId)
+        if (shelf.found && shelf.status && !/draft/i.test(shelf.status)) throw new CmdError('drm_locked', `Title is ${shelf.status}; DRM (${before.drm}) cannot be changed after publishing.`)
+        await openSetup(page, spec.titleId, 'content')
+      }
       if (!before.drmLocked) {
         await page.locator(`input[name="data[is_drm]-radio"][value="${spec.drm}"]`).check({ force: true }); await page.waitForTimeout(1500)
         const consent = page.locator('#data-non-drm-download-consent')

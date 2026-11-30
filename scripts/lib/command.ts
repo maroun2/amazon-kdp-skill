@@ -10,17 +10,19 @@
  * - non-GET requests to KDP/Ads hosts are recorded; a dry run or read that sent a save/submit-like
  *   request fails loudly
  * - operation_busy (another thread holds the Amazon session lock): wait 60 s and retry
- * - auth_required before any commit: release the browser and lock, run the same silent recovery
- *   that `login:remote` runs first (saved-session SSO refresh, no desktop, no URL), retry once
+ * - auth_required before any commit: release the browser and lock, run `login:remote` once and keep
+ *   only its status; already_connected retries the command, input_needed stops its desktop again
  * - final result: one JSON line on stdout, also written to <out>/result.json
  */
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import type { BrowserContext, Locator, Page, Request } from 'playwright'
 import { withSavedBrowser } from '../../server/src/savedBrowser.js'
 import { launchKdpBrowser } from '../../server/src/browserLaunch.js'
-import { checkServiceSession, type AmazonService } from '../../server/src/serviceSession.js'
+import type { AmazonService } from '../../server/src/serviceSession.js'
 import { KdpAuthError } from '../../server/src/kdpClient.js'
 import { pageAuthState } from '../../server/src/authState.js'
 import { claimOnce } from './once.js'
@@ -66,6 +68,9 @@ export function decideMode(kind: Kind, flags: Flags): { dryRun: boolean } {
 /** Pathname fragments that mean a request changed Amazon state. */
 export const WRITE_PATH = /(save|draft|submit|launch|publish|create|update|delete|remove|upload|apply|archive|atlas)/i
 const AUDITED_HOST = /(^|\.)(kdp\.amazon\.com|advertising\.amazon\.com|kdpreports\.amazon\.com)$/
+/** POSTs that only read or validate (seen live on the Ads create form): campaign-name uniqueness
+ * check and the ad preview render. */
+const READ_ONLY_POST = /^\/cb\/create\/(duplicate-name|sp\/creative-preview)$/
 const TELEMETRY = /(unagi|metrics|csm|tricorder|\/log|uedata|clog|fls-|beacon|rum|telemetry|weblab|token-refresh|ajax\/counter)/i
 export type SeenRequest = { method: string; host: string; path: string; suspicious: boolean }
 export function classifyRequest(method: string, url: string): SeenRequest | null {
@@ -73,7 +78,7 @@ export function classifyRequest(method: string, url: string): SeenRequest | null
   let u: URL
   try { u = new URL(url) } catch { return null }
   if (!AUDITED_HOST.test(u.hostname)) return null
-  const telemetry = TELEMETRY.test(u.pathname)
+  const telemetry = TELEMETRY.test(u.pathname) || READ_ONLY_POST.test(u.pathname)
   return { method, host: u.hostname, path: u.pathname.slice(0, 160), suspicious: !telemetry && WRITE_PATH.test(u.pathname) }
 }
 
@@ -149,10 +154,29 @@ async function waitForMemory(log: Ctx<unknown>['log']): Promise<void> {
   throw new CmdError('low_memory', `Less than ${min} MB RAM available; not starting a browser.`)
 }
 
-/** Same first step as `login:remote`: load the service with the saved session and let SSO refresh it. */
-async function silentRecover(service: AmazonService): Promise<{ connected: boolean; code?: string }> {
-  const r = await checkServiceSession(service) as { connected: boolean; code?: string }
-  return { connected: r.connected === true, code: r.code }
+/**
+ * Run `login:remote` for the service and keep only its status. Its headful worker can finish SSO
+ * where a headless check cannot. On input_needed the desktop it published is stopped again and
+ * nothing of its output (handoff URL) leaves this function: the agent runs login:remote itself.
+ */
+export async function silentRecover(service: AmazonService): Promise<{ connected: boolean; code?: string }> {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+  const run = spawnSync(path.join(root, 'node_modules/.bin/tsx'), [path.join(root, 'scripts/remote-login.ts'), `--service=${service}`],
+    { cwd: root, encoding: 'utf8', timeout: 300_000 })
+  const status = recoveryStatus(run.stdout ?? '')
+  if (status === 'already_connected') return { connected: true }
+  if (status === 'input_needed') {
+    const controller = process.env.REMOTE_GUI_CONTROLLER ?? path.join(os.homedir(), '.claude/skills/remote-gui/scripts/remote_gui.py')
+    spawnSync('python3', [controller, 'stop', '--json'], { encoding: 'utf8', timeout: 60_000 })
+    return { connected: false, code: 'input_needed' }
+  }
+  return { connected: false, code: status ?? `login_remote_exit_${run.status}` }
+}
+
+/** Status word of a login:remote result; never the rest of it. */
+export function recoveryStatus(stdout: string): string | null {
+  const m = stdout.match(/"status"\s*:\s*"([a-z_]+)"/)
+  return m ? m[1] : null
 }
 
 export async function runCommand<S>(def: CommandDef<S>, argv = process.argv.slice(2)): Promise<void> {
@@ -202,14 +226,14 @@ export async function runCommand<S>(def: CommandDef<S>, argv = process.argv.slic
           const r = await silentRecover(def.service).catch(err => ({ connected: false, code: (err as { code?: string }).code ?? 'error' }))
           logLine({ recovery: r.connected ? 'already_connected' : r.code })
           if (r.connected) continue
-          throw new CmdError('auth_required', `Amazon ${def.service} session expired and silent recovery failed. Run: npm run login:remote -- --service=${def.service}; it returns a handoff only when a person must sign in.`)
+          throw new CmdError(r.code === 'input_needed' ? 'input_needed' : 'auth_required', `Amazon ${def.service} session needs a person (login:remote reported ${r.code}). Run: npm run login:remote -- --service=${def.service} and follow its status; this command never prints a handoff URL.`)
         }
         throw e
       }
     }
     const suspicious = requests.filter(r => r.suspicious)
     if ((dryRun || def.kind === 'read') && suspicious.length)
-      throw new CmdError('unexpected_write_request', 'A dry run or read sent a write-like request; inspect before trusting this command.', suspicious)
+      throw new CmdError('unexpected_write_request', 'A dry run or read sent a write-like request; inspect before trusting this command.', { suspicious, result })
     emit({ ok: true, dryRun, outDir: out, committed, writeRequests: suspicious.length ? suspicious : undefined, ...result })
   } catch (e) {
     const err = e as { code?: string; message?: string; detail?: unknown }
@@ -254,7 +278,8 @@ async function attempt<S>(def: CommandDef<S>, spec: S, flags: Flags, dryRun: boo
       },
       ...makeCommitter(def.name, dryRun, committed, log),
     }
-    return def.run(ctx)
+    try { return await def.run(ctx) }
+    catch (e) { await ctx.dump('error-page').catch(() => {}); throw e }
   }
   if (def.browser === 'public') {
     const browser = await launchKdpBrowser({ headless: true })
