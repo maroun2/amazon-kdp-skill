@@ -109,7 +109,8 @@ test('Kindle spec and pricing diff', () => {
   assert.throws(() => validateKindle({ titleId: 'EXAMPLE0001', pricing: { kdpSelect: false, royalty: '70', prices: { CA: '6.99' } } }), /primary marketplace US/)
   assert.throws(() => validateKindle({ titleId: 'EXAMPLE0001', preview: { maxPages: 5000 } }), /1-1500/)
   const s = validateKindle({ titleId: 'EXAMPLE0001', drm: false, pricing: { kdpSelect: false, royalty: '70', prices: { US: '4.99' } } })
-  assert.equal(s.preview.device, 'Phone'); assert.equal(s.drm, false)
+  assert.equal(s.preview.device, 'Phone'); assert.equal(s.drm, false); assert.equal(s.republish, false)
+  assert.equal(validateKindle({ titleId: 'EXAMPLE0001', republish: true }).republish, true)
   const state = { kdpSelect: false, royalty: '70_PERCENT', marketplace: 'US', territoriesAll: true, territoryCount: 245, rows: [{ market: 'US', price: '4.99', row: '' }], fileSize: '', publishButton: true, alerts: [] } as PricingState
   assert.deepEqual(pricingDiff(state, s.pricing!), [])
   assert.deepEqual(pricingDiff({ ...state, royalty: '35_PERCENT', rows: [{ market: 'US', price: '2.99', row: '' }] }, s.pricing!), ['royalty 35_PERCENT -> 70_PERCENT', 'US price 2.99 -> 4.99'])

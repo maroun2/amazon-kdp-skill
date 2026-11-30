@@ -165,7 +165,9 @@ export async function silentRecover(service: AmazonService): Promise<{ connected
     { cwd: root, encoding: 'utf8', timeout: 300_000 })
   const status = recoveryStatus(run.stdout ?? '')
   if (status === 'already_connected') return { connected: true }
+  if (!status && /operation_busy|Another KDP operation owns session lock/.test(run.stderr ?? '')) return { connected: false, code: 'operation_busy' }
   if (status === 'input_needed') {
+    // remote-gui runs one desktop and refuses to start a second, so this stops the one just opened.
     const controller = process.env.REMOTE_GUI_CONTROLLER ?? path.join(os.homedir(), '.claude/skills/remote-gui/scripts/remote_gui.py')
     spawnSync('python3', [controller, 'stop', '--json'], { encoding: 'utf8', timeout: 60_000 })
     return { connected: false, code: 'input_needed' }
@@ -226,6 +228,11 @@ export async function runCommand<S>(def: CommandDef<S>, argv = process.argv.slic
           const r = await silentRecover(def.service).catch(err => ({ connected: false, code: (err as { code?: string }).code ?? 'error' }))
           logLine({ recovery: r.connected ? 'already_connected' : r.code })
           if (r.connected) continue
+          if (r.code === 'operation_busy' && busyWaitedMs < maxBusyMs) {
+            recovered = false
+            logLine({ waiting: 'operation_busy (recovery)', waitedMs: busyWaitedMs })
+            await sleep(60_000); busyWaitedMs += 60_000; continue
+          }
           throw new CmdError(r.code === 'input_needed' ? 'input_needed' : 'auth_required', `Amazon ${def.service} session needs a person (login:remote reported ${r.code}). Run: npm run login:remote -- --service=${def.service} and follow its status; this command never prints a handoff URL.`)
         }
         throw e

@@ -39,12 +39,18 @@ await runCommand<KindleSpec>({
     await dump('precheck-pricing')
     blockers.push(...pricingDiff(pricing, spec.pricing!).map(d => `pricing differs: ${d}`))
     blockers.push(...pricing.alerts.map(a => `pricing alert: ${a}`))
+    // The once-ledger only knows clicks made here: a title published any other way is caught by its Bookshelf status.
+    const shelf = await readBookshelfRow(page, spec.titleId)
+    if (shelf.found && shelf.status && !/draft/i.test(shelf.status) && !spec.republish)
+      blockers.push(`title is already ${shelf.status} on the Bookshelf; set "republish": true only to publish a change to a live title`)
+    if (!shelf.found) blockers.push('title not found on the Bookshelf')
+    await openSetup(page, spec.titleId, 'pricing')
     const button = page.getByRole('button', { name: 'Publish Your Kindle eBook', exact: true })
     const visible = []
     for (let i = 0; i < await button.count(); i++) if (await button.nth(i).isVisible()) visible.push(i)
     if (visible.length !== 1) blockers.push(`expected one visible "Publish Your Kindle eBook" button, found ${visible.length}`)
     log({ blockers })
-    const precheck = { manuscriptFile: content.manuscriptFile, drm: content.drm, preview: content.preview.slice(0, 200), pricing: { royalty: pricing.royalty, marketplace: pricing.marketplace, kdpSelect: pricing.kdpSelect, territoriesAll: pricing.territoriesAll, rows: pricing.rows.map(r => `${r.market} ${r.price}`) } }
+    const precheck = { bookshelfStatus: shelf.found ? shelf.status : null, manuscriptFile: content.manuscriptFile, drm: content.drm, preview: content.preview.slice(0, 200), pricing: { royalty: pricing.royalty, marketplace: pricing.marketplace, kdpSelect: pricing.kdpSelect, territoriesAll: pricing.territoriesAll, rows: pricing.rows.map(r => `${r.market} ${r.price}`) } }
     if (blockers.length) throw new CmdError('precheck_failed', `Not publishing: ${blockers.join('; ')}`, precheck)
     if (dryRun) return { titleId: spec.titleId, precheck, warnings: [DRM_WARNING], wouldClick: 'Publish Your Kindle eBook' }
     await commit('Publish Your Kindle eBook', button, { once })

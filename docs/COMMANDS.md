@@ -38,7 +38,7 @@ Exit codes: 0 ok, 1 failed (see `code`), 2 invalid spec.
 | `kindle:content` | write | `titleId`, `manuscript`?, `cover`?, `aiContent`?, `drm`? |
 | `kindle:pricing` | write | `titleId`, `pricing` |
 | `kindle:preview` | read | `titleId`, `preview` {device, from, maxPages, scale, locations} |
-| `kindle:publish` | write | `titleId`, `drm`, `pricing` (re-checked against the page) |
+| `kindle:publish` | write | `titleId`, `drm`, `pricing` (re-checked against the page), `republish`? (needed when the title is already live) |
 | `aplus:draft` | write | `name`, `modules` [{type, image, alt, aiPeople}] |
 | `aplus:preview` | read | `name` |
 | `aplus:submit` | write | `name`, `asin`, `modules`? (count check) |

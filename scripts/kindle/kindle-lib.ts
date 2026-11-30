@@ -29,6 +29,8 @@ export type KindleSpec = {
   drm: boolean | null
   pricing: { kdpSelect: false; royalty: '35' | '70'; marketplace: string; prices: Record<string, string>; worldwide: true } | null
   preview: { device: 'Phone' | 'Tablet' | 'Kindle E-reader'; from: number; maxPages: number; scale: number; locations: number[] }
+  /** Publishing a title that is already live (to apply a new price or file) must be asked for. */
+  republish: boolean
 }
 
 function aiPart(v: unknown, key: string): AiPart | null {
@@ -80,6 +82,7 @@ export function validateKindle(raw: unknown): KindleSpec {
     manuscript: absFile(o, 'manuscript', /\.(epub|docx|kpf)$/i, true),
     cover: absFile(o, 'cover', /\.(jpe?g|tiff?)$/i, true),
     ai, drm: (o.drm as boolean | undefined) ?? null, pricing,
+    republish: o.republish === true,
     preview: { device: device as KindleSpec['preview']['device'], from: int(pv.from, 1, 1, 100000, 'preview.from'), maxPages: int(pv.maxPages, 10, 1, 1500, 'preview.maxPages'), scale: int(pv.scale, 2, 1, 3, 'preview.scale'), locations: locs as number[] },
   }
 }
