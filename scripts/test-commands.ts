@@ -97,7 +97,7 @@ test('Ads parsers: campaign header, metrics, placements from Bid adjustments tex
   const h = parseCampaignHeader(text)
   assert.equal(h.name, 'auto example'); assert.equal(h.status, 'Delivering'); assert.equal(h.dailyBudget, '10.15'); assert.equal(h.targeting, 'automatic'); assert.equal(h.country, 'United States')
   assert.deepEqual(h.schedule, { start: 'Nov 28, 2026', end: 'No end date' }); assert.equal(h.reportingRange, 'Nov 23 - Nov 29, 2026')
-  assert.deepEqual(parseMetrics(text), { Clicks: '0', 'Total cost': '$0.00', CPC: '-', Purchases: '0', 'Purchase rate': '0%', Sales: '$0.00' })
+  assert.deepEqual(parseMetrics(text), { Clicks: '0', 'Total cost': '$0.00', CPC: null, Purchases: '0', 'Purchase rate': '0%', Sales: '$0.00' })
   assert.equal(uniqueNameAnswer([{ status: 200, body: '{"isUnique":false}' }]), false)
   assert.equal(uniqueNameAnswer([{ status: 200, body: '{"isUnique":false}' }, { status: 200, body: '{"isUnique":true}' }]), true)
   assert.equal(uniqueNameAnswer([]), null)

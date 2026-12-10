@@ -9,7 +9,7 @@
 import { CmdError, runCommand, uniqueVisible } from '../lib/command.js'
 import { bodyText, inputAfter, open, waitText } from '../lib/page.js'
 import { adGroupIdsOn, adGroupUrl, campaignUrl, readDefaultBid, readTargetingRows, resolveEntity, toMoney, validateBids, type BidsSpec, type GroupName } from './ads-lib.js'
-import { readCampaignStatus } from './ads-read.js'
+import { openTab, readCampaignStatus } from './ads-read.js'
 
 await runCommand<BidsSpec>({
   name: 'ads:set-bids', kind: 'write', browser: 'session', service: 'ads',
@@ -21,22 +21,19 @@ await runCommand<BidsSpec>({
     const e = await resolveEntity(page, spec.entityId)
     let g = spec.adGroupId
     if (!g) {
-      await open(page, campaignUrl(e, spec.campaignId))
-      await waitText(page, /Status:[\s\S]*Total: \d+/, 90_000, 'campaign ad-group table')
+      await openTab(page, campaignUrl(e, spec.campaignId, 'ad-groups'), /Status:[\s\S]*Total: \d+/, 'campaign ad-group table')
       await page.waitForTimeout(3000)
       const ids = await adGroupIdsOn(page, spec.campaignId)
       if (ids.length !== 1) throw new CmdError('adgroup_ambiguous', `Campaign has ${ids.length} ad groups; put "adGroupId" in the spec.`, ids)
       g = ids[0]
     }
     const readTargeting = async () => {
-      await open(page, adGroupUrl(e, spec.campaignId, g, 'targeting'))
-      await waitText(page, /Close match|Loose match|Substitutes|Complements/, 60_000, 'targeting tab')
+      await openTab(page, adGroupUrl(e, spec.campaignId, g, 'targeting'), /Close match|Loose match|Substitutes|Complements/, 'targeting tab')
       await page.waitForTimeout(3000)
       return readTargetingRows(page)
     }
     const readSettings = async () => {
-      await open(page, adGroupUrl(e, spec.campaignId, g, 'settings'))
-      await waitText(page, /Default bid/, 60_000, 'ad group settings')
+      await openTab(page, adGroupUrl(e, spec.campaignId, g, 'settings'), /Default bid/, 'ad group settings')
       await page.waitForTimeout(2500)
       return readDefaultBid(page)
     }

@@ -133,14 +133,38 @@ export const toMoney = (s: string | null | undefined) => {
 }
 
 /** "Clicks\n0\nView details\nTotal cost\n$0.00..." -> first value after each known metric label. */
-export function parseMetrics(text: string): Record<string, string> {
+export function parseMetrics(text: string): Record<string, string | null> {
   const labels = ['Impressions', 'Clicks', 'CTR', 'Spend', 'Total cost', 'Cost', 'CPC', 'Orders', 'Purchases', 'Purchase rate', 'Sales', 'ACOS', 'ROAS', 'Units sold', 'KENP read']
-  const out: Record<string, string> = {}
+  const out: Record<string, string | null> = {}
   for (const l of labels) {
-    const m = text.match(new RegExp(`(?:^|\\n)${l}\\s*\\n\\s*([-–$€£]?[\\d.,]+%?|-|–)(?:\\n|$)`))
-    if (m) out[l] = m[1]
+    // Overview tiles show "—" (em dash) for "no data": reported as null.
+    const m = text.match(new RegExp(`(?:^|\\n)${l}\\s*\\n\\s*([-–—$€£]?[\\d.,]+%?|-|–|—)(?:\\n|$)`))
+    if (m) out[l] = /^[-–—]$/.test(m[1]) ? null : m[1]
   }
   return out
+}
+
+/**
+ * Placement table on the Bid adjustments tab: per placement the bidding strategy, impressions, clicks, CTR,
+ * cost, CPC, purchases, sales and ACOS ("—" = null). Cells follow each placement name as
+ * name, strategy, adjustment, adjustment (duplicated), then the metrics.
+ */
+export type PlacementRow = { placement: string; strategy: string; impressions: number | null; clicks: number | null; cost: string | null; purchases: string | null; sales: string | null }
+export function parsePlacementRows(text: string): PlacementRow[] {
+  const lines = text.split('\n').map(l => l.trim())
+  const start = lines.indexOf('Placement name')
+  if (start < 0) return []
+  const dash = (v: string | undefined) => (v === undefined || /^[-–—]$/.test(v) ? null : v)
+  const num = (v: string | undefined) => { const d = dash(v); return d && /^[\d,]+$/.test(d) ? Number(d.replace(/,/g, '')) : null }
+  const rows: PlacementRow[] = []
+  for (const label of Object.values(PLACEMENTS)) {
+    const i = lines.indexOf(label, start)
+    if (i < 0) continue
+    const c = lines.slice(i + 1, i + 12)
+    if (!/bidding|bids|fixed/i.test(c[0] ?? '')) continue
+    rows.push({ placement: label, strategy: c[0], impressions: num(c[3]), clicks: num(c[4]), cost: dash(c[6]), purchases: dash(c[8]), sales: dash(c[9]) })
+  }
+  return rows
 }
 
 /** Campaign header ("Status:Delivering", "Budget:$10.15 Daily", …) plus summary metrics. */
@@ -215,8 +239,10 @@ export async function readDefaultBid(page: Page): Promise<string | null> {
 
 /** Bid adjustments tab: placement inputs or text. Opens the tab by its visible name. */
 export async function readPlacements(page: Page, e: string, c: string) {
-  await open(page, campaignUrl(e, c))
-  await waitText(page, /Settings|Ad groups|Bid adjustments/, 90_000, 'campaign page')
+  for (let attempt = 0; ; attempt++) {
+    await open(page, campaignUrl(e, c))
+    try { await waitText(page, /Bid adjustments/, 45_000, 'campaign page'); break } catch (err) { if (attempt >= 2) throw err }
+  }
   const tab = page.locator(`xpath=//*[(self::a or self::button or @role="tab") and normalize-space(.)=${xpathString('Bid adjustments')}]`)
   if (!(await tab.count())) return { source: 'not_found' as const, values: {} }
   await tab.first().click()
@@ -227,8 +253,9 @@ export async function readPlacements(page: Page, e: string, c: string) {
     const input = inputAfter(page, label)
     if (await input.count()) { const v = (await input.inputValue().catch(() => '')).trim(); if (/^\d{1,3}$/.test(v)) values[k] = Number(v) }
   }
-  const fromText = parsePlacementsText(await bodyText(page))
-  return { source: 'bid_adjustments_tab' as const, url: page.url(), values: { ...fromText, ...values }, textLength: text.length }
+  const full = await bodyText(page)
+  const fromText = parsePlacementsText(full)
+  return { source: 'bid_adjustments_tab' as const, url: page.url(), values: { ...fromText, ...values }, rows: parsePlacementRows(full), textLength: text.length }
 }
 
 export async function adGroupIdsOn(page: Page, campaignId: string): Promise<string[]> {

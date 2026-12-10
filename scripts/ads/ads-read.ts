@@ -4,13 +4,15 @@ import type { Ctx } from '../lib/command.js'
 import { bodyText, open, waitText } from '../lib/page.js'
 import {
   adGroupIdsOn, adGroupUrl, campaignUrl, parseCampaignHeader, readDefaultBid,
-  readPlacements, readTargetingRows, STATES,
+  readPlacements, readTargetingRows, STATES, type PlacementRow,
 } from './ads-lib.js'
+
+/** Header plus metric tiles: the Overview tab shows "Total cost" and "Purchases" tiles, the older page a metrics row and an ad-group table ("Total: N"). */
+const CAMPAIGN_READY = /Status:[\s\S]*(?:Total cost\s*\n\s*(?:\$[\d.,]+|[-–—])\s*\n[\s\S]*Purchases\s*\n|Total: \d+)/
 
 export async function readCampaignStatus(ctx: Pick<Ctx<unknown>, 'page' | 'log' | 'dump'>, entityId: string, campaignId: string, adGroupIds: string[] = []) {
   const { page, log, dump } = ctx
-  await open(page, campaignUrl(entityId, campaignId))
-  const text = await waitText(page, /Status:[\s\S]*(Total cost|Spend|Clicks)[\s\S]*Total: \d+/, 90_000, 'campaign page')
+  const text = await openTab(page, campaignUrl(entityId, campaignId), CAMPAIGN_READY, 'campaign page')
   await page.waitForTimeout(4000)
   const full = await bodyText(page)
   await dump('campaign', false)
@@ -21,7 +23,26 @@ export async function readCampaignStatus(ctx: Pick<Ctx<unknown>, 'page' | 'log' 
   for (const g of ids.slice(0, 5)) adGroups.push(await readAdGroup(page, dump, entityId, campaignId, g))
   const placements = await readPlacements(page, entityId, campaignId)
   await dump('bid-adjustments', false)
-  return { entityId, campaign, adGroups, placements }
+  // Impressions and clicks are not tiles on the Overview tab; the Bid adjustments table (default range) carries them per placement ("—" in a count column means none, so it adds as 0).
+  const rows: PlacementRow[] = 'rows' in placements ? placements.rows ?? [] : []
+  const sum = (k: 'impressions' | 'clicks') => rows.length ? String(rows.reduce((n, r) => n + (r[k] ?? 0), 0)) : null
+  const metrics = { ...campaign.metrics, Impressions: sum('impressions'), Clicks: sum('clicks') }
+  const biddingStrategy = rows[0] && rows.every(r => r.strategy === rows[0].strategy) ? rows[0].strategy : null
+  return { entityId, campaign: { ...campaign, biddingStrategy, metrics }, adGroups, placements }
+}
+
+/** Open a page; Amazon sometimes renders "Sorry, something went wrong" for the data widgets, so retry the load (3 tries, still fails closed). */
+export async function openTab(page: Page, url: string, ready: RegExp, what: string): Promise<string> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await open(page, url)
+      return await waitText(page, ready, 45_000, what)
+    } catch (e) {
+      // Only load failures retry; sign-in prompts and other errors propagate at once.
+      const retryable = (e as { code?: string }).code === 'page_not_ready' || /net::ERR_/.test(String((e as Error).message))
+      if (!retryable || attempt >= 2) throw e
+    }
+  }
 }
 
 export async function readAdGroup(page: Page, dump: Ctx<unknown>['dump'], e: string, c: string, g: string) {
@@ -31,13 +52,11 @@ export async function readAdGroup(page: Page, dump: Ctx<unknown>['dump'], e: str
   const defaultBid = await readDefaultBid(page)
   const settingsText = await bodyText(page)
   await dump(`adgroup-${g}-settings`, false)
-  await open(page, adGroupUrl(e, c, g, 'targeting'))
-  const tt = await waitText(page, /Close match|Loose match|Substitutes|Complements|Keyword|Product targeting|No targets/i, 60_000, 'ad group targeting')
+  const tt = await openTab(page, adGroupUrl(e, c, g, 'targeting'), /Close match|Loose match|Substitutes|Complements|Keyword|Product targeting|No targets/i, 'ad group targeting')
   await page.waitForTimeout(3000)
   const targeting = await readTargetingRows(page)
   await dump(`adgroup-${g}-targeting`, false)
-  await open(page, adGroupUrl(e, c, g, 'ads'))
-  await waitText(page, /B0[A-Z0-9]{8}|\b\d{9}[\dX]\b|No ads/, 60_000, 'ad group ads')
+  await openTab(page, adGroupUrl(e, c, g, 'ads'), /B0[A-Z0-9]{8}|\b\d{9}[\dX]\b|No ads/, 'ad group ads')
   await page.waitForTimeout(3000)
   const adsText = await bodyText(page)
   await dump(`adgroup-${g}-ads`, false)
