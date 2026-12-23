@@ -16,7 +16,7 @@ const { kdpGoto } = await import('../server/src/kdpHttp.js')
 const { settleAuth, pageAuthState } = await import('../server/src/authState.js')
 const { authenticatedDashboard, parseService, serviceFromArgs, serviceUrl } = await import('../server/src/serviceSession.js')
 const { decideRemoteResult, keepPublishedDesktop } = await import('../server/src/remoteHandoff.js')
-const { KdpAuthError, KdpChallengeError, KdpClientError } = await import('../server/src/kdpClient.js')
+const { KdpAuthError, KdpChallengeError, KdpClientError, KdpUnverifiedError } = await import('../server/src/kdpClient.js')
 const { sessionFilePath, withSessionOperation } = await import('../server/src/session.js')
 let browser: Browser
 let origin: string
@@ -157,6 +157,34 @@ test('delayed automatic success after readiness/publication keeps desktop until 
   let delay=0
   await keepPublishedDesktop({isPublished:async()=>false,health:()=>({active:false}),wait:async()=>{delay++}})
   assert.equal(delay,0)
+})
+
+test('Ads account switcher API proves sign-in; empty or non-JSON answers do not', async () => {
+  const c=await browser.newContext()
+  const p=await c.newPage()
+  let answer: {type:string, body:string} = {type:'application/json', body:JSON.stringify({accounts:[{accounts:[{entityId:'amzn1.ads-account.g.x',nestedAccounts:[{entityId:'ENTITYFIXTURE123'}]}]}]})}
+  await p.route('**/*',route=>{
+    if (route.request().url().includes('/trim/accountswitcher-init')) return route.fulfill({body:answer.body,contentType:answer.type})
+    return route.fulfill({body:'<h1>Campaigns</h1>',contentType:'text/html'})
+  })
+  try {
+    await p.goto('https://advertising.amazon.com/campaign-manager/all-campaigns')
+    assert.equal(await authenticatedDashboard(p,'ads'),true)
+    answer={type:'application/json', body:JSON.stringify({accounts:[]})}
+    assert.equal(await authenticatedDashboard(p,'ads'),false)
+    answer={type:'text/html', body:'<html>sign in</html>'}
+    assert.equal(await authenticatedDashboard(p,'ads'),false)
+    await p.goto('https://advertising.amazon.com/')
+    answer={type:'application/json', body:JSON.stringify({accounts:[{entityId:'ENTITYFIXTURE123'}]})}
+    assert.equal(await authenticatedDashboard(p,'ads'),false, 'public landing path never counts')
+  } finally { await c.close() }
+})
+
+test('unverified service page is a handoff case, not a hard error', () => {
+  const e = new KdpUnverifiedError('ads')
+  assert.ok(e instanceof KdpClientError)
+  assert.equal(e.code,'input_needed')
+  assert.match(e.message,/lacks authenticated account evidence/)
 })
 
 test('real launcher suppresses stale URL when worker recovers during public route health check', async () => {

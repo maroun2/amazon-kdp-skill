@@ -1,7 +1,7 @@
 import type { Page } from 'playwright'
 import { KDP_API, KDP_ROYALTIES_PAGE } from './config.js'
 import { kdpFetchJson, kdpGoto } from './kdpHttp.js'
-import { KdpAuthError, KdpClientError, sessionStatusForFailure } from './kdpClient.js'
+import { KdpAuthError, KdpClientError, KdpUnverifiedError, sessionStatusForFailure } from './kdpClient.js'
 import { settleAuth } from './authState.js'
 import { withSavedBrowser } from './savedBrowser.js'
 import { sessionExists } from './session.js'
@@ -24,11 +24,38 @@ export function serviceFromArgs(args: string[]): AmazonService {
 export const serviceUrl = (service: AmazonService) => service === 'ads'
   ? 'https://advertising.amazon.com/cm/campaigns' : KDP_ROYALTIES_PAGE
 
+/** Ads account switcher API: answers only for a signed-in advertiser and lists that
+ * advertiser's entity ids. Public shell and signed-out sessions get no entity list. */
+export async function adsAccountEntities(page: Page): Promise<string[]> {
+  if (new URL(page.url()).hostname !== 'advertising.amazon.com') return []
+  const body = await page.evaluate(async () => {
+    try {
+      const path = encodeURIComponent(location.pathname)
+      const r = await fetch(`/trim/accountswitcher-init?pageUrl=${path}&timestamp=${Date.now()}`, {credentials:'include', redirect:'manual', headers:{accept:'application/json'}})
+      if (!r.ok || !/json/.test(r.headers.get('content-type') ?? '')) return ''
+      return await r.text()
+    } catch { return '' }
+  }).catch(() => '')
+  if (!body) return []
+  const ids = new Set<string>()
+  const walk = (v: unknown) => {
+    if (Array.isArray(v)) v.forEach(walk)
+    else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) {
+      if (k === 'entityId' && typeof x === 'string' && /^ENTITY[A-Z0-9]+$/.test(x)) ids.add(x)
+      else walk(x)
+    }
+  }
+  try { walk(JSON.parse(body)) } catch { return [] }
+  return [...ids]
+}
+
 /** Positive account controls required; public Ads shell and campaign URL are insufficient. */
 export async function authenticatedDashboard(page: Page, service: AmazonService): Promise<boolean> {
   const url = new URL(page.url())
   if (service === 'ads') {
     if (url.hostname !== 'advertising.amazon.com' || !/^\/(?:campaign-manager\/|cm\/)/.test(url.pathname)) return false
+    // Strongest evidence: the signed-in account API lists real advertiser entities.
+    if ((await adsAccountEntities(page)).length > 0) return true
     const account = page.locator('[data-testid="account-switcher"], [data-test-id="account-switcher"], #aac-account-switcher, [data-testid="entity-selector"], button[aria-label*="Switch account"], button[aria-label*="Select account"]')
     let namedAccount = false
     for (let i = 0; i < await account.count(); i++) {
@@ -63,7 +90,7 @@ export async function verifyServicePage(page: Page, service: AmazonService, time
     if (await authenticatedDashboard(page, service)) return
     await page.waitForTimeout(500)
   } while (Date.now() < deadline)
-  throw new KdpClientError(`${service} dashboard lacks authenticated account evidence. Existing session preserved.`)
+  throw new KdpUnverifiedError(service)
 }
 
 export async function checkServiceSession(service: AmazonService) {
