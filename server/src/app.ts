@@ -53,7 +53,7 @@ import { readSessionMeta, removeSession, withSessionOperation } from './session.
 import { installGuards } from './httpAuth.js'
 import { ApprovalRequiredError, ApprovalsInvalidError } from './approvals.js'
 import type { KdpPrintContentSettings } from './kdpContentUpdate.js'
-import { DraftSaveUnavailableError, WriteBlockedError } from './writeGate.js'
+import { DraftSaveUnavailableError, OutcomeUnknownError, WriteBlockedError } from './writeGate.js'
 import { readRecoveryLearnings } from './kdpRecoveryStore.js'
 
 export const app = express()
@@ -741,6 +741,10 @@ function handleKdpError(res: express.Response, e: unknown, fallback: string): vo
   }
   if (e instanceof ApprovalsInvalidError || e instanceof WriteBlockedError || e instanceof DraftSaveUnavailableError) {
     res.status(409).json({ error: e.message, code: e.code })
+    return
+  }
+  if (e instanceof OutcomeUnknownError) {
+    res.status(502).json({ error: e.message, code: e.code })
     return
   }
   if (e instanceof EgressError || e instanceof OperationBusyError || e instanceof UploadLimitError || e instanceof KdpChallengeError) {

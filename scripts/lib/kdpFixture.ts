@@ -12,6 +12,7 @@ import { type Browser, type BrowserContext, chromium, type Page } from 'playwrig
 export const sessionDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kdp-gate-'))
 process.env.KDP_SESSION_DIR = sessionDir
 process.env.KDP_REQUEST_DELAY_MS = '0'
+process.env.KDP_AUTH_SETTLE_MS = '0'
 for (const name of ['KDP_API_TOKEN', 'KDP_APPROVALS_FILE', 'KDP_BIND_HOST', 'KDP_RECOVERY_LEARNINGS_FILE']) delete process.env[name]
 
 const { resolveChromiumExecutablePath } = await import('../../server/src/browserLaunch.js')
@@ -28,13 +29,17 @@ export const button = (id: string, label: string, post = ''): string =>
       onclick="event.preventDefault();${post ? `send('${post}')` : ''}">
     <span class="a-button-text" id="${id}-announce">${label}</span></span></span>`
 
-const shell = (body: string): string => `<!doctype html><title>KDP fixture</title>
+export const shell = (body: string): string => `<!doctype html><title>KDP fixture</title>
 <style>.a-button{display:inline-block;position:relative;padding:6px}.a-button-input{position:absolute;inset:0;opacity:.01;width:100%;height:100%}</style>
 <script>
   async function send(action) {
     const values = Object.fromEntries([...document.querySelectorAll('input[name]')].map((e) => [e.name, e.value]))
     await fetch('/fixture/' + action, { method: 'POST', body: JSON.stringify(values) })
     if (action === 'publish') document.body.insertAdjacentHTML('beforeend', '<p>Your book has been submitted.</p>')
+  }
+  function uploaded(input, kind) {
+    document.querySelector('[name="data[print_book][publisher_' + kind + '][source_file_name]"]').value = input.files[0].name
+    send('upload-' + kind)
   }
   function openDialog(action, id, label) {
     document.body.insertAdjacentHTML('beforeend',
@@ -50,26 +55,27 @@ export const pricingPage = (buttons: string, price = '9.99'): string => shell(`
 export const DRAFT = button('save', 'Save as Draft', 'save-pricing')
 export const PUBLISH = button('save-and-publish', 'Save and Publish', 'publish')
 
-export const detailsPage = (titleId = TITLE): string => shell(`
-  <input id="data-print-book-keywords-0" name="data[print_book][keywords][0]" value="old keyword">
+export const detailsPage = (titleId = TITLE, { keyword = 'old keyword', node = '', extra = '' } = {}): string => shell(`
+  <input id="data-print-book-keywords-0" name="data[print_book][keywords][0]" value="${keyword}">
   <input name="data[print_book][title_id]" value="${titleId}">
   <input id="data-print-book-title" name="data[print_book][title]" value="Fixture Book">
-  <input type="hidden" name="data[print_book][selected_browse_nodes][0][id]" value="">
+  <input type="hidden" name="data[print_book][selected_browse_nodes][0][id]" value="${node}">${extra}
   <button id="categories-modal-button" onclick="document.getElementById('picker').hidden=false">Choose categories</button>
   <div role="dialog" id="picker" hidden><select><option value="">-</option><option value='{"nodeId":"3398"}'>Humor</option></select>
-    <button onclick="send('save-categories')">Save categories</button></div>
+    <button onclick="document.querySelector('[name*=browse_nodes]').value='3398';document.getElementById('picker').hidden=true;send('save-categories')">Save categories</button></div>
   ${button('save', 'Save as Draft', 'save-details')}${button('save-and-continue', 'Save and Continue', 'save-details')}`)
 
-export const contentPage = (interior = 'book.pdf', cover = 'cover.pdf'): string => shell(`
+export const contentPage = (interior = 'book.pdf', cover = 'cover.pdf', extra = ''): string => shell(`${extra}
   <input name="data[print_book][publisher_interior][status]" value="SUCCESS">
   <input name="data[print_book][publisher_interior][source_file_name]" value="${interior}">
   <input name="data[print_book][publisher_cover][status]" value="SUCCESS">
   <input name="data[print_book][publisher_cover][source_file_name]" value="${cover}">
-  <input type="file" id="data-print-book-publisher-interior-file-upload-AjaxInput" accept=".pdf" onchange="send('upload')">
+  <input type="file" id="data-print-book-publisher-interior-file-upload-AjaxInput" accept=".pdf" onchange="uploaded(this,'interior')">
+  <input type="file" id="data-print-book-publisher-cover-file-upload-AjaxInput" accept=".pdf" onchange="uploaded(this,'cover')">
   <button id="print-preview-announce" onclick="location.href='/fixture/print-previewer'">Launch Previewer</button>
-  ${DRAFT}`)
+  ${button('save', 'Save as Draft', 'save-content')}`)
 
-const row = (titleId: string): string => `<tr id="${titleId}"><td id="${titleId}-actions">
+const row = (titleId: string, status: string): string => `<tr id="${titleId}"><td><div><span>Paperback</span> <b>${status}</b></div></td><td id="${titleId}-actions">
   <span id="x-${titleId}-other-actions"><a class="a-popover-trigger" href="#" onclick="document.getElementById('menu-${titleId}').hidden=false;return false">...</a></span>
   <a href="#" onclick="openDialog('unpublish-${titleId}','ok-u','Unpublish');return false">Unpublish paperback</a>
   <a href="#" onclick="openDialog('archive-${titleId}','ok-a','Archive');return false">Archive title</a></td></tr>`
@@ -77,8 +83,55 @@ const menu = (titleId: string, open = false): string => `<div class="a-popover" 
   <a href="#" id="print_delete-${titleId}" onclick="openDialog('delete-${titleId}','delete-title-ok-announce','OK');return false">Delete paperback</a></div>`
 
 /** The other title's menu is already open, as a trap for page-wide lookups. */
-export const bookshelfPage = (titles: string[], menus = true): string =>
-  shell(`<table>${titles.map(row).join('')}</table>${menus ? titles.map((t) => menu(t, t === OTHER)).join('') : menu(OTHER, true)}`)
+export const bookshelfPage = (titles: string[], menus = true, status: Record<string, string> = {}): string =>
+  shell(`<table>${titles.map((t) => row(t, status[t] ?? 'LIVE')).join('')}</table>${menus ? titles.map((t) => menu(t, t === OTHER)).join('') : menu(OTHER, true)}`)
+
+/**
+ * One paperback as KDP stores it. Pages show what is stored, writes change it.
+ * `ignores` lists writes that KDP answers normally but does not carry out.
+ */
+export class FakeBook {
+  price = '9.99'
+  keyword = 'old keyword'
+  node = ''
+  interior = 'book.pdf'
+  cover = 'cover.pdf'
+  isbn = ''
+  ink = 'BW_WHITE'
+  release = 'false'
+  status = 'Draft'
+  pricingOpen = true
+  shelf = [OTHER, TITLE]
+  buttons = DRAFT + PUBLISH
+  ignores: string[] = []
+
+  readonly pages = {
+    '/details': () => detailsPage(TITLE, { keyword: this.keyword, node: this.node, extra: `
+      <input type="hidden" name="data[print_book][future_release][enabled]" value="${this.release}">
+      <input type="hidden" name="data[print_book][is_public_domain]" value="false">` }),
+    '/content': () => contentPage(this.interior, this.cover, `
+      <input type="radio" name="data[print_book][ink_and_paper]" value="BW_WHITE" ${this.ink === 'BW_WHITE' ? 'checked' : ''}>
+      <input type="radio" name="data[print_book][ink_and_paper]" value="COLOR_COLOR" ${this.ink === 'COLOR_COLOR' ? 'checked' : ''}>
+      <input id="print-isbn-free-isbn" name="data[view][free_isbn]" value="${this.isbn}">
+      <button id="free-print-isbn-btn-announce" onclick="openDialog('assign-isbn','print-isbn-confirm-button-announce','Assign ISBN')">Get a free KDP ISBN</button>`),
+    '/pricing': () => (this.pricingOpen ? pricingPage(this.buttons, this.price) : shell('<p>Finish the previous step.</p>')),
+    '/bookshelf': () => bookshelfPage(this.shelf, true, { [TITLE]: this.status }),
+  }
+
+  readonly onWrite = (action: string, body: string): void => {
+    if (this.ignores.includes(action)) return
+    const form = (() => { try { return JSON.parse(body) as Record<string, string> } catch { return {} } })()
+    const named = (end: string): string => Object.entries(form).find(([k]) => k.endsWith(end))?.[1] ?? ''
+    if (action === 'save-details') { this.keyword = named('[keywords][0]'); this.node = named('[selected_browse_nodes][0][id]') }
+    if (action === 'save-content') { this.interior = named('[publisher_interior][source_file_name]'); this.cover = named('[publisher_cover][source_file_name]') }
+    if (action === 'save-pricing') this.price = named('price-input-usd')
+    if (action === 'publish') { this.status = 'In review'; this.price = named('price-input-usd') || this.price }
+    if (action === `unpublish-${TITLE}`) this.status = 'Unpublished'
+    if (action === `delete-${TITLE}` || action === `archive-${TITLE}`) this.shelf = this.shelf.filter((id) => id !== TITLE)
+    if (action === 'approve-proof') this.pricingOpen = true
+    if (action === 'assign-isbn') this.isbn = '9790000000001'
+  }
+}
 
 export type Sent = { method: string; path: string; body: string }
 export type Fixture = { context: BrowserContext; page: Page; sent: Sent[]; writes: () => string[]; close: () => Promise<void> }
@@ -91,6 +144,7 @@ export const browser = (): Promise<Browser> => (shared ??= chromium.launch({
 export async function openFixture(
   access: 'read' | 'draft' | null,
   pages: Record<string, string | (() => string)>,
+  options: { onWrite?: (action: string, body: string) => void; previewerShows?: string } = {},
 ): Promise<Fixture> {
   const context = await (await browser()).newContext()
   const sent: Sent[] = []
@@ -104,11 +158,14 @@ export async function openFixture(
     const request = route.request()
     const target = new URL(request.url())
     sent.push({ method: request.method(), path: target.pathname, body: request.postData() ?? '' })
-    if (request.method() !== 'GET') return route.fulfill({ body: '{}', contentType: 'application/json' })
+    if (request.method() !== 'GET') {
+      options.onWrite?.(target.pathname.replace('/fixture/', ''), request.postData() ?? '')
+      return route.fulfill({ body: '{}', contentType: 'application/json' })
+    }
     if (target.pathname === '/fixture/print-previewer') {
       return route.fulfill({
         contentType: 'text/html',
-        body: shell(`<span id="printpreview_approve_button_enabled"><a href="#" onclick="send('approve-proof').then(()=>history.back());return false">Approve</a></span>`),
+        body: shell(`<p>${options.previewerShows ?? TITLE}</p><span id="printpreview_approve_button_enabled"><a href="#" onclick="send('approve-proof').then(()=>history.back());return false">Approve</a></span>`),
       })
     }
     const body = answer(request.url())
@@ -128,6 +185,9 @@ export async function openFixture(
   context.on('page', (page) => {
     const wait = page.waitForTimeout.bind(page)
     page.waitForTimeout = (ms) => wait(Math.min(ms, 60))
+    // These pages have no late requests, and "networkidle" adds half a second to each load.
+    const goto = page.goto.bind(page)
+    page.goto = (url, options) => goto(url, { ...options, waitUntil: 'load' })
   })
   const page = await context.newPage()
   return {
@@ -135,6 +195,17 @@ export async function openFixture(
     writes: () => sent.filter((r) => r.method !== 'GET').map((r) => r.path.replace('/fixture/', '')),
     close: () => context.close(),
   }
+}
+
+/** Run something against one fake book, which starts with these values. */
+export async function withBook(
+  change: Partial<FakeBook>,
+  fn: (f: Fixture & { book: FakeBook }) => Promise<void>,
+  { access = 'draft', previewerShows }: { access?: 'read' | 'draft'; previewerShows?: string } = {},
+): Promise<void> {
+  const book = Object.assign(new FakeBook(), change)
+  const f = await openFixture(access, book.pages, { onWrite: book.onWrite, previewerShows })
+  try { await fn({ ...f, book }) } finally { await f.close() }
 }
 
 export async function closeAll(): Promise<void> {

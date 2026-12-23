@@ -1,6 +1,8 @@
 import type { Page } from 'playwright'
 import { KdpClientError } from './kdpClient.js'
-import { clickDraftControl } from './writeGate.js'
+import { setupTargetFromUrl } from './kdpWizard.js'
+import type { KdpBookFormat } from './metadataStore.js'
+import { clickDraftControl, WriteBlockedError } from './writeGate.js'
 
 export async function dismissKdpOverlays(page: Page): Promise<void> {
   await page.keyboard.press('Escape').catch(() => {})
@@ -61,19 +63,21 @@ export async function clickKdpActionButton(
   return clicked
 }
 
-/** Save this wizard page as a draft and stay in the draft flow. */
-export async function saveDraft(page: Page): Promise<string> {
+/** Before anything is saved or sent: the open page must be of exactly this book. */
+export function requireBookPage(page: Page, titleId: string, format: KdpBookFormat): void {
+  if (titleId === 'new') return // KDP may give the id at any moment
+  const target = setupTargetFromUrl(page.url())
+  if (target?.titleId !== titleId || target.format !== format) {
+    throw new WriteBlockedError(`The open page is not of ${titleId} (${format}). Nothing was saved.`)
+  }
+}
+
+/** Save the open wizard page of this book as a draft and stay in the draft flow. */
+export async function saveDraft(page: Page, titleId: string, format: KdpBookFormat): Promise<string> {
+  requireBookPage(page, titleId, format)
   return clickKdpActionButton(page, {
     buttonIds: ['save-announce', 'unsaved-changes-save-announce', 'save-and-continue-announce'],
     labels: ['Save as Draft', 'Save Changes', 'Save', 'Save and Continue'],
-    isSave: true,
-  })
-}
-
-export async function clickKdpSaveAndContinue(page: Page): Promise<string> {
-  return clickKdpActionButton(page, {
-    buttonIds: ['save-and-continue-announce', 'unsaved-changes-save-announce', 'save-announce'],
-    labels: ['Save and Continue', 'Save as Draft', 'Save'],
     isSave: true,
   })
 }

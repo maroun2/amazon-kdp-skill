@@ -19,6 +19,9 @@ export async function pageAuthState(page: Page): Promise<'clear' | 'signin' | 'c
   return 'clear'
 }
 
+/** How long a page must look signed in. The fixture tests shorten it: their pages never redirect. */
+const CLEAR_MS = Number(process.env.KDP_AUTH_SETTLE_MS ?? 1500)
+
 /** Allow client-side redirects/SSO to finish before declaring user input necessary. */
 export async function settleAuth(page: Page, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
@@ -27,7 +30,7 @@ export async function settleAuth(page: Page, timeoutMs = 15_000): Promise<void> 
     const state = await pageAuthState(page)
     if (state === 'clear') {
       clearSince ||= Date.now()
-      if (Date.now() - clearSince >= Math.min(1500, timeoutMs)) return
+      if (Date.now() - clearSince >= Math.min(CLEAR_MS, timeoutMs)) return
     } else clearSince = 0
     if (Date.now() >= deadline) {
       if (state === 'challenge') throw new KdpChallengeError()

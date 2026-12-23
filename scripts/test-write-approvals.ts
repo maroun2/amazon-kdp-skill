@@ -6,18 +6,19 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { after, describe, test } from 'node:test'
-import { bookshelfPage, button, closeAll, contentPage, detailsPage, DRAFT, type Fixture, openFixture, OTHER, pricingPage, PUBLISH, sessionDir, TITLE } from './lib/kdpFixture.js'
+import { bookshelfPage, button, closeAll, contentPage, detailsPage, type Fixture, openFixture, OTHER, pricingPage, PUBLISH, sessionDir, TITLE, withBook } from './lib/kdpFixture.js'
 
 const { approveRequest, ApprovalRequiredError, peekApproval, requestApproval } = await import('../server/src/approvals.js')
 type Intent = Parameters<typeof peekApproval>[0]
 const { setupPageUrl } = await import('../server/src/kdpMetadata.js')
 
 const { archiveTitleOnPage, deleteTitleOnPage, unpublishTitleOnPage } = await import('../server/src/kdpTitleActions.js')
-const { publishBookOnPage, publishIntent, publishOnPage } = await import('../server/src/kdpPublish.js')
+const { publishBookOnPage, publishOnPage, readPublishIntent } = await import('../server/src/kdpPublish.js')
 const { approvePrintProof, proofIntent } = await import('../server/src/kdpContentWait.js')
 const { completePrintContentOnPage } = await import('../server/src/kdpContentUpdate.js')
+const { openPricingPageWithRetry } = await import('../server/src/kdpPricingUpdate.js')
 const { pressIrreversible } = await import('../server/src/writeGate.js')
-const { recordUploadedFile } = await import('../server/src/uploadLedger.js')
+const { identifyFile, recordUploadedFile } = await import('../server/src/uploadLedger.js')
 
 const approve = async (intent: Intent, ttlMs?: number) => approveRequest((await requestApproval(intent)).code, ttlMs)
 const needsApproval = (e: unknown) => e instanceof ApprovalRequiredError
@@ -27,128 +28,124 @@ async function on(access: 'read' | 'draft' | null, pages: Parameters<typeof open
   const f = await openFixture(access, pages)
   try { await fn(f) } finally { await f.close() }
 }
+/** The approval that this draft needs right now. */
+async function publishIntentOf({ page }: Fixture): Promise<Intent> {
+  await openPricingPageWithRetry(page, 'paperback', TITLE)
+  return readPublishIntent(page, TITLE, 'paperback')
+}
 
 after(closeAll)
 
-describe('approvals at the click', { concurrency: 4 }, () => {
-  const request = (listPriceUsd: string, titleId = TITLE) => ({ format: 'paperback' as const, titleId, dryRun: false, publish: true, pricing: { listPriceUsd } })
+// What was uploaded for which book. Written first: the ledger takes one writer at a time.
+const file = (sha256: string) => ({ file: 'book.pdf', sha256 })
+const cover = { file: 'cover.pdf', sha256: 'c'.repeat(64) }
+await recordUploadedFile(TITLE, 'paperback', 'interior', file('new'))
+await recordUploadedFile(TITLE, 'paperback', 'cover', cover)
+const id = 'PROOFTITLE04'
+const files = { interiorPath: path.join(sessionDir, 'book.pdf'), coverPath: path.join(sessionDir, 'cover.pdf') }
+const names: string[] = []
+for (const [kind, source] of [['interior', files.interiorPath], ['cover', files.coverPath]] as const) {
+  await fs.writeFile(source, kind)
+  const identity = await identifyFile(source)
+  names.push(identity.file)
+  await recordUploadedFile(id, 'paperback', kind, identity)
+}
 
-  test('publish: refused without approval, or with one for other values, title or format', async () => {
-    await approve(await publishIntent(request('9.98')))
-    await approve(await publishIntent(request('9.97', OTHER)))
-    await approve({ ...(await publishIntent(request('9.97'))), format: 'hardcover' })
-    await approve({ ...(await publishIntent(request('9.97'))), action: 'archive' })
-    await on('draft', { '/pricing': pricingPage(PUBLISH, '9.97') }, async ({ page, writes }) => {
-      await assert.rejects(publishOnPage(page, request('9.97')), (e: Error) => needsApproval(e) && /different values/.test(e.message))
-      await assert.rejects(publishBookOnPage(page, request('9.97')), needsApproval)
-      assert.deepEqual(writes(), [])
+// Each test has its own price, so that no approval of one fits another.
+describe('approvals at the click', { concurrency: 4 }, () => {
+  const request = (listPriceUsd: string) => ({ format: 'paperback' as const, titleId: TITLE, dryRun: false, publish: true, pricing: { listPriceUsd } })
+
+  test('publish: refused without approval, or with one for other values, title, format or action', async () => {
+    await withBook({ price: '9.97' }, async (f) => {
+      const intent = await publishIntentOf(f)
+      await approve({ ...intent, values: { ...intent.values, pricing: { listPriceUsd: '9.98' } } })
+      await approve({ ...intent, titleId: OTHER })
+      await approve({ ...intent, format: 'hardcover' })
+      await approve({ ...intent, action: 'archive' })
+      await assert.rejects(publishOnPage(f.page, request('9.97')), (e: Error) => needsApproval(e) && /different values/.test(e.message))
+      await assert.rejects(publishBookOnPage(f.page, request('9.97')), needsApproval)
+      assert.deepEqual(f.writes(), [])
     })
   })
 
   test('publish: exact approval works once; the second run is refused', async () => {
-    const wanted = request('7.11')
-    await approve(await publishIntent(wanted))
-    await on('draft', { '/pricing': pricingPage(DRAFT + PUBLISH, '7.11') }, async ({ page, writes }) => {
-      assert.deepEqual(await publishOnPage(page, wanted), { confirmed: true, errors: [] })
-      assert.deepEqual(writes(), ['publish'])
-      await assert.rejects(publishOnPage(page, wanted), (e: Error) => needsApproval(e) && /already used/.test(e.message))
-      assert.deepEqual(writes(), ['publish'])
+    await withBook({ price: '7.11' }, async (f) => {
+      await approve(await publishIntentOf(f))
+      assert.deepEqual(await publishOnPage(f.page, request('7.11')), { status: 'in review' })
+      f.book.status = 'Draft' // the same draft again
+      await assert.rejects(publishOnPage(f.page, request('7.11')), (e: Error) => needsApproval(e) && /already used/.test(e.message))
+      assert.deepEqual(f.writes(), ['publish'])
     })
   })
 
   test('publish: page showing another price or an error stops it and keeps the approval', async () => {
-    const wanted = request('7.22')
-    await approve(await publishIntent(wanted))
-    for (const html of [pricingPage(PUBLISH, '7.99'), pricingPage(`<div class="a-alert-error">Price too low</div>${PUBLISH}`, '7.22'),
-      pricingPage(PUBLISH + button('second', 'Publish', 'publish'), '7.22')]) {
-      await on('draft', { '/pricing': html }, async ({ page, writes }) => {
-        await assert.rejects(publishOnPage(page, wanted), /Not published|exactly one visible button/)
-        assert.deepEqual(writes(), [])
-      })
-    }
-    await peekApproval(await publishIntent(wanted))
+    await withBook({ price: '7.22' }, async (f) => {
+      const intent = await publishIntentOf(f)
+      await approve(intent)
+      for (const change of [{ price: '7.99' }, { price: '7.22', buttons: `<div class="a-alert-error">Price too low</div>${PUBLISH}` },
+        { buttons: PUBLISH + button('second', 'Publish', 'publish') }]) {
+        Object.assign(f.book, change)
+        await assert.rejects(publishOnPage(f.page, request('7.22')), /Not published|exactly one visible button/)
+      }
+      assert.deepEqual(f.writes(), [])
+      await peekApproval(intent)
+    })
   })
 
   test('publish: an expired approval is refused', async () => {
-    const wanted = request('7.33')
-    await approve(await publishIntent(wanted), 1)
-    await new Promise((r) => setTimeout(r, 20))
-    await on('draft', { '/pricing': pricingPage(PUBLISH, '7.33') }, async ({ page, writes }) => {
-      await assert.rejects(publishOnPage(page, wanted), (e: Error) => needsApproval(e) && /expired/.test(e.message))
-      assert.deepEqual(writes(), [])
+    await withBook({ price: '7.33' }, async (f) => {
+      await approve(await publishIntentOf(f), 1)
+      await new Promise((r) => setTimeout(r, 20))
+      await assert.rejects(publishOnPage(f.page, request('7.33')), (e: Error) => needsApproval(e) && /expired/.test(e.message))
+      assert.deepEqual(f.writes(), [])
     })
   })
 
-  test('publish: a file swapped after approval no longer matches', async () => {
+  test('files: two versions with one name get different names on KDP', async () => {
     const file = path.join(sessionDir, 'swap.pdf')
     await fs.writeFile(file, 'version 1')
-    const wanted = { ...request('7.44'), content: { interiorPath: file } }
-    await approve(await publishIntent(wanted))
+    const first = await identifyFile(file)
     await fs.writeFile(file, 'version 2')
-    await assert.rejects(peekApproval(await publishIntent(wanted)), needsApproval)
+    assert.notEqual((await identifyFile(file)).file, first.file)
   })
 
-  test('wizard: saves the price as a draft, then publishes; publish carries the price when no draft exists', async () => {
-    let price = '5.00'
-    const live = { '/details': detailsPage(), '/pricing': () => pricingPage(DRAFT + PUBLISH, price) }
-    await approve(await publishIntent(request('6.11')))
-    await on('draft', live, async (f) => {
-      f.page.on('request', (r) => { if (r.url().endsWith('/save-pricing')) price = '6.11' })
-      const result = await publishBookOnPage(f.page, request('6.11'))
-      assert.equal(result.published, true, JSON.stringify(result))
-      assert.deepEqual(f.writes(), ['save-pricing', 'publish'])
-    })
-    await approve(await publishIntent(request('6.22')))
-    await on('draft', { '/details': detailsPage(), '/pricing': pricingPage(PUBLISH, '5.00') }, async (f) => {
-      const result = await publishBookOnPage(f.page, request('6.22'))
-      assert.equal(result.published, true, JSON.stringify(result))
-      assert.deepEqual(f.writes(), ['publish'])
-      assert.equal(JSON.parse(f.sent.at(-1)!.body)['price-input-usd'], '6.22')
-    })
-  })
-
-  test('wizard: a failed step or another title stops it before the approval is spent', async () => {
-    const wanted = { ...request('6.33'), categories: [{ path: ['No Such Category'] }] }
-    await approve(await publishIntent(wanted))
-    await on('draft', { '/details': detailsPage(), '/pricing': pricingPage(DRAFT + PUBLISH, '6.33') }, async (f) => {
+  test('wizard: a failed step stops it before the approval is spent', async () => {
+    await withBook({ price: '6.33' }, async (f) => {
+      const intent = await publishIntentOf(f)
+      await approve(intent)
+      const wanted = { ...request('6.33'), categories: [{ path: ['No Such Category'] }] }
       const result = await publishBookOnPage(f.page, wanted)
       assert.equal(result.published, false)
       assert.match(result.errors.join(), /Not published, and no approval was spent/)
       assert.equal(f.writes().includes('publish'), false)
+      await peekApproval(intent)
     })
-    const moved = { ...wanted, categories: [{ browseNodeId: '3398' }] }
-    await approve(await publishIntent(moved))
-    await on('draft', { '/details': detailsPage(OTHER), '/pricing': pricingPage(DRAFT + PUBLISH, '6.33') }, async (f) => {
-      await f.page.goto(setupPageUrl('paperback', TITLE, 'details'))
-      await f.page.route('**/fixture/save-details', (route) => route.fulfill({ body: '{}' }))
-      f.page.on('request', (r) => { if (r.url().endsWith('/save-details')) void f.page.goto(setupPageUrl('paperback', OTHER, 'details')).catch(() => {}) })
-      await assert.rejects(publishBookOnPage(f.page, moved).then((r) => {
-        assert.equal(r.published, false)
-        throw new Error(r.errors.join())
-      }), /instead of|Not published|KDP opened/)
-      assert.equal(f.writes().includes('publish'), false)
+  })
+
+  test('details: when KDP leads to another book after a save, that one is never saved', async () => {
+    await withBook({ ignores: ['save-details'] }, async (f) => {
+      const saved: string[] = []
+      f.page.on('request', (r) => { if (r.url().endsWith('/save-details')) saved.push(r.frame().url()) })
+      f.page.on('requestfinished', (r) => { if (r.url().endsWith('/save-details')) void f.page.evaluate((u) => { location.href = u }, setupPageUrl('paperback', OTHER, 'details')).catch(() => {}) })
+      const wanted = { format: 'paperback' as const, titleId: TITLE, dryRun: false, details: { keywords: ['fresh'] } }
+      await assert.rejects(publishBookOnPage(f.page, wanted), /outcome is unknown/)
+      assert.ok(saved.length > 0)
+      assert.deepEqual(saved.filter((url) => !url.includes(`/${TITLE}/`)), [])
     })
-    await peekApproval(await publishIntent(wanted))
-    await peekApproval(await publishIntent(moved))
   })
 
   for (const [action, run] of [['unpublish', unpublishTitleOnPage], ['delete', deleteTitleOnPage], ['archive', archiveTitleOnPage]] as const) {
     test(`${action}: refused without approval, or with one for another title; once with it`, async () => {
-      let titles = [OTHER, TITLE]
-      const pages = { '/bookshelf': () => bookshelfPage(titles) }
       await approve(simple(action, OTHER))
-      await on('draft', pages, async ({ page, writes }) => {
-        await assert.rejects(run(page, TITLE, 'paperback'), needsApproval)
-        assert.deepEqual(writes(), [])
-      })
-      await approve(simple(action))
-      await on('draft', pages, async (f) => {
-        f.page.on('request', (r) => { if (r.method() === 'POST') titles = [OTHER] })
-        const result = await run(f.page, TITLE, 'paperback').catch((e: Error) => ({ success: false, errors: [e.message] }))
+      await withBook({ status: 'LIVE' }, async (f) => {
+        const go = () => run(f.page, TITLE, 'paperback')
+        await assert.rejects(go(), needsApproval)
+        assert.deepEqual(f.writes(), [])
+        await approve(simple(action))
+        assert.equal((await go()).success, true)
         assert.deepEqual(f.writes(), [`${action}-${TITLE}`], 'exactly this title, once')
-        // The fixture drops the row; for unpublish that ends in "row not found" instead of success.
-        if (action !== 'unpublish') assert.equal(result.success, true, result.errors.join())
-        await assert.rejects(run(f.page, TITLE, 'paperback'), needsApproval)
+        Object.assign(f.book, { status: 'LIVE', shelf: [OTHER, TITLE] })
+        await assert.rejects(go(), needsApproval)
         assert.equal(f.writes().length, 1)
       })
     })
@@ -166,11 +163,8 @@ describe('approvals at the click', { concurrency: 4 }, () => {
   })
 
   test('print proof: refused without approval, or for another version of the file; once with it', async () => {
-    const file = (sha256: string) => ({ file: 'book.pdf', sha256 })
-    const cover = { file: 'cover.pdf', sha256: 'unknown' }
-    await recordUploadedFile(TITLE, 'paperback', 'interior', file('new'))
     await approve(proofIntent(TITLE, 'paperback', { interior: file('old'), cover }))
-    await on('draft', { '/content': contentPage() }, async ({ page, writes }) => {
+    await withBook({ pricingOpen: false }, async ({ page, writes }) => {
       await page.goto(setupPageUrl('paperback', TITLE, 'content'))
       await assert.rejects(approvePrintProof(page), needsApproval)
       assert.deepEqual(writes(), [])
@@ -180,19 +174,11 @@ describe('approvals at the click', { concurrency: 4 }, () => {
     })
   })
 
-  test('content upload without a proof approval saves the draft and says what is missing', async () => {
-    const id = 'PROOFTITLE04'
-    const files = { interiorPath: path.join(sessionDir, 'book.pdf'), coverPath: path.join(sessionDir, 'cover.pdf') }
-    const { identifyFile } = await import('../server/src/uploadLedger.js')
-    for (const [kind, file] of [['interior', files.interiorPath], ['cover', files.coverPath]] as const) {
-      await fs.writeFile(file, kind)
-      await recordUploadedFile(id, 'paperback', kind, await identifyFile(file))
-    }
-    await on('draft', { '/content': contentPage(), '/details': detailsPage(id), '/pricing': pricingPage(DRAFT) }, async ({ page, writes }) => {
+  test('content upload without a proof approval leaves the draft and says what is missing', async () => {
+    await on('draft', { '/content': contentPage(names[0], names[1]), '/details': detailsPage(id), '/pricing': '<p>Finish the previous step.</p>' }, async ({ page, writes }) => {
       const result = await completePrintContentOnPage(page, id, 'paperback', { ...files, printSettings: { assignFreeIsbn: false } })
       assert.equal(result.proof.state, 'approval-required')
-      assert.equal(writes().includes('approve-proof'), false)
-      assert.ok(writes().every((w) => w === 'save-pricing'), writes().join())
+      assert.deepEqual(writes(), [], 'KDP already had both files')
     })
   })
 

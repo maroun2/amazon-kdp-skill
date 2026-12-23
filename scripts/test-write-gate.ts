@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { after, describe, test } from 'node:test'
-import { bookshelfPage, button, closeAll, contentPage, detailsPage, DRAFT, type Fixture, KDP, openFixture, pricingPage, PUBLISH, sessionDir, TITLE } from './lib/kdpFixture.js'
+import { bookshelfPage, button, closeAll, contentPage, detailsPage, DRAFT, type Fixture, KDP, openFixture, pricingPage, PUBLISH, sessionDir, TITLE, withBook } from './lib/kdpFixture.js'
 
 const { approveRequest, listApprovals, peekApproval, requestApproval } = await import('../server/src/approvals.js')
 type Intent = Parameters<typeof peekApproval>[0]
@@ -18,7 +18,7 @@ const { updateCategoriesOnPage } = await import('../server/src/kdpCategories.js'
 const { createTitleOnPage } = await import('../server/src/kdpCreateTitle.js')
 const { deleteTitleOnPage } = await import('../server/src/kdpTitleActions.js')
 const { checkPublishRequest, createTitle, publishBook, publishBookOnPage } = await import('../server/src/kdpPublish.js')
-const { approvePrintProof, saveContentPage } = await import('../server/src/kdpContentWait.js')
+const { approvePrintProof } = await import('../server/src/kdpContentWait.js')
 const { completePrintContentOnPage, uploadBookContentOnPage } = await import('../server/src/kdpContentUpdate.js')
 
 const { executeRecoveryAction } = await import('../server/src/kdpRecovery.js')
@@ -57,22 +57,22 @@ describe('write gate', { concurrency: 4 }, () => {
   })
 
   test('pricing save: presses the draft button when both are there, and no "continue" on pricing', async () => {
-    await on('draft', { '/pricing': pricingPage(PUBLISH + DRAFT) }, async ({ page, writes }) => {
+    await withBook({ buttons: PUBLISH + DRAFT }, async ({ page, writes }) => {
       const result = await updateBookPricingOnPage(page, TITLE, 'paperback', { listPriceUsd: '8.99' }, false)
       assert.equal(result.saved, true)
       assert.deepEqual(writes(), ['save-pricing'])
     })
     await on('draft', { '/pricing': pricingPage(button('save-and-continue', 'Save and Continue', 'publish')) }, async ({ page, writes }) => {
       await page.goto(pricingUrl)
-      await assert.rejects(saveDraft(page), /Could not click/)
+      await assert.rejects(saveDraft(page, TITLE, 'paperback'), /Could not click/)
       assert.deepEqual(writes(), [])
     })
   })
 
-  test('recovery cannot press publish or approve a proof', async () => {
+  test('recovery cannot save, press publish or approve a proof', async () => {
     await on('draft', { '/pricing': pricingPage(PUBLISH), '/content': contentPage() }, async ({ page, writes }) => {
       await page.goto(pricingUrl)
-      await assert.rejects(executeRecoveryAction(page, 'save_as_draft', { step: 'pricing' }), onlyPublish)
+      await executeRecoveryAction(page, 'save_as_draft' as never, { step: 'pricing' })
       await page.goto(setupPageUrl('paperback', TITLE, 'content'))
       await executeRecoveryAction(page, 'approve_manuscript_preview' as never, { step: 'content' })
       assert.deepEqual(writes(), [])
@@ -90,7 +90,7 @@ describe('write gate', { concurrency: 4 }, () => {
       ['requestSubmit', ({ page }) => page.evaluate(() => document.querySelector('form')!.requestSubmit(document.querySelector<HTMLInputElement>('#save-and-publish input')))],
       ['after setContent', async ({ page }) => {
         await page.setContent(pricingPage(PUBLISH))
-        await assert.rejects(saveDraft(page), onlyPublish)
+        await assert.rejects(saveDraft(page, TITLE, 'paperback'), onlyPublish)
         await page.locator('#save-and-publish input').click()
       }],
     ]
@@ -108,7 +108,7 @@ describe('write gate', { concurrency: 4 }, () => {
   test('a context without the gate cannot be written through', async () => {
     await on(null, { '/pricing': pricingPage(DRAFT + PUBLISH) }, async ({ page, writes }) => {
       await page.goto(pricingUrl)
-      await assert.rejects(saveDraft(page), blocked)
+      await assert.rejects(saveDraft(page, TITLE, 'paperback'), blocked)
       await assert.rejects(gate.pressIrreversible(page, simple('publish'), { control: page.getByRole('button'), label: /publish/i }), blocked)
       assert.deepEqual(writes(), [])
     })
@@ -162,7 +162,7 @@ describe('dry runs cannot write', { concurrency: 4 }, () => {
         () => uploadBookContentOnPage(page, TITLE, 'paperback', 'interior', pdf, { dryRun: false }),
         () => completePrintContentOnPage(page, TITLE, 'paperback', { interiorPath: pdf, coverPath: '' }),
         () => approvePrintProof(page),
-        () => saveContentPage(page),
+        () => saveDraft(page, TITLE, 'paperback'),
         () => deleteTitleOnPage(page, 'READTITLE006', 'paperback'),
         () => publishBookOnPage(page, { format: 'paperback', titleId: TITLE, dryRun: false }),
       ]
@@ -173,17 +173,18 @@ describe('dry runs cannot write', { concurrency: 4 }, () => {
   })
 
   test('a full wizard dry run fills every step and sends nothing', async () => {
-    await on('read', { '/pricing': pricingPage(DRAFT + PUBLISH), '/details': detailsPage() }, async (f) => {
+    await withBook({}, async (f) => {
       const result = await publishBookOnPage(f.page, {
         format: 'paperback', titleId: TITLE, publish: true,
         details: { keywords: ['new keyword'] }, categories: [{ path: ['Humor'] }], pricing: { listPriceUsd: '8.99' },
       })
       assert.equal(result.dryRun, true, 'dry run is the default')
       assert.deepEqual(result.errors, [])
-      assert.deepEqual(result.steps.map((s) => [s.step, s.success]), [['details', true], ['categories', true], ['save-details', true], ['pricing', true]])
+      assert.deepEqual(result.steps.map((s) => [s.step, s.success]), [['details', true], ['categories', true], ['save-details', true], ['pricing', true], ['publish', true]])
+      assert.equal(result.approvals, undefined, 'nothing to approve while the draft still has to be saved')
       assert.deepEqual(f.writes(), [])
       gate.assertNoBlockedClicks(f.context)
-    })
+    }, { access: 'read' })
   })
 
   test('contradictory publish requests are refused; a create dry run opens no browser', async () => {

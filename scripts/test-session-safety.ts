@@ -81,14 +81,14 @@ test('rolling hour blocks 21st upload, frees exact boundary, rejects clock rollb
 
 test('failed transfer counts, ledger survives restarts, corrupt ledger blocks', async () => {
   const {installWriteGate} = await import('../server/src/writeGate.js')
-  const context = {pages:()=>[],exposeBinding:async()=>{},addInitScript:async()=>{},request:{fetch:async()=>{}}} as unknown as BrowserContext
-  const input = {page:()=>({context:()=>context,url:()=>'https://kdp.amazon.com/'}),setInputFiles: async () => { throw new Error('uncertain transfer') }} as unknown as Locator
+  const context = {pages:()=>[],exposeBinding:async()=>{},on:()=>{},once:()=>{},addInitScript:async()=>{},request:{fetch:async()=>{}}} as unknown as BrowserContext
+  const input = {page:()=>({context:()=>context,url:()=>'https://kdp.amazon.com/en_US/title-setup/paperback/TESTTITLE001/content'}),setInputFiles: async () => { throw new Error('uncertain transfer') }} as unknown as Locator
   const file = path.join(dir,'fixture.pdf')
   await fs.writeFile(file,'fixture')
-  await assert.rejects(uploadFile(input,file,'interior'),{code:'write_blocked'})
+  await assert.rejects(uploadFile(input,file,'interior','TESTTITLE001','paperback'),{code:'write_blocked'})
   await assert.rejects(fs.access(path.join(dir,'uploads.json')),{code:'ENOENT'},'a refused upload reserves nothing')
   await installWriteGate(context,'draft')
-  await assert.rejects(uploadFile(input,file,'interior'),/uncertain transfer/)
+  await assert.rejects(uploadFile(input,file,'interior','TESTTITLE001','paperback'),/uncertain transfer/)
   assert.equal(JSON.parse(await fs.readFile(path.join(dir,'uploads.json'),'utf8')).length,1)
   for (let i=1;i<20;i++) await reserveUpload()
   await assert.rejects(reserveUpload(),UploadLimitError)

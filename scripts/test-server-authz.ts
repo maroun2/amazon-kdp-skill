@@ -331,9 +331,8 @@ test('real app: publish, create and categories', async () => {
   const post = (url: string, json: unknown) => request(s.port, 'POST', url, { json, headers: AUTH })
   const spec = { format: 'paperback', titleId: 'B0FAKE0002', publish: true, pricing: { listPriceUsd: '9.99' } }
   try {
-    const live = await post('/api/kdp/publish', { ...spec, dryRun: false })
-    assert.equal(live.status, 403)
-    assert.match(live.body.summary, /listPriceUsd: 9\.99/)
+    // The approval is for the draft as KDP shows it, so without a session there is nothing to approve.
+    assert.equal((await post('/api/kdp/publish', { ...spec, dryRun: false })).body.code, 'auth_required')
     for (const [bad, why] of [
       [{ ...spec, create: true, dryRun: false }, /not both/],
       [{ ...spec, titleId: undefined, create: true, dryRun: false }, /run that creates it/],
@@ -375,7 +374,7 @@ test('scripts: documented usage works with the token file, over IPv6 too, and pr
   const a = express()
   installGuards(a, { ...base, apiToken: token })
   a.use(express.json())
-  a.all(/.*/, (req, res) => { got.push({ url: req.url, body: req.body, auth: req.get('authorization') }); res.json({ success: true, errors: [], approvals: [{ code: 'ABC234', approved: false, summary: 'publish X' }] }) })
+  a.all(/.*/, (req, res) => { got.push({ url: req.url, body: req.body, auth: req.get('authorization') }); res.json({ dryRun: req.body?.dryRun, success: true, saved: true, published: true, errors: [], approvals: [{ code: 'ABC234', approved: false, summary: 'publish X' }] }) })
   const v6 = http.createServer(a)
   await new Promise<void>((r) => v6.listen(0, '::1', r))
   const url = { KDP_API_URL: `http://[::1]:${(v6.address() as { port: number }).port}` }
@@ -387,10 +386,10 @@ test('scripts: documented usage works with the token file, over IPv6 too, and pr
   await fs.writeFile(updates, JSON.stringify({ dryRun: false, updates: [{ titleId: 'B0FAKE0003', format: 'paperback', changes: { title: 'T' } }] }))
   try {
     const cases: Array<[string[], string, unknown]> = [
-      [['scripts/publish-book.mjs', spec], '/api/kdp/publish', true],
-      [['scripts/publish-book.mjs', spec, '--live'], '/api/kdp/publish', false],
-      [['scripts/publish-book.mjs', '--live', spec], '/api/kdp/publish', false],
       [['scripts/kdp-cli.mjs', 'publish', spec], '/api/kdp/publish', true],
+      [['scripts/kdp-cli.mjs', 'publish', spec, '--live'], '/api/kdp/publish', false],
+      [['scripts/kdp-cli.mjs', 'publish', '--live', spec], '/api/kdp/publish', false],
+      [['scripts/kdp-cli.mjs', 'publish', held, '--live'], '/api/kdp/publish', true],
       [['scripts/update-kdp-metadata.mjs', updates], '/api/kdp/metadata/update', true],
       [['scripts/update-kdp-metadata.mjs', updates, '--live'], '/api/kdp/metadata/update', false],
       [['scripts/update-kdp-metadata.mjs', held, '--live'], '/api/kdp/metadata/update', true],
@@ -410,13 +409,69 @@ test('scripts: documented usage works with the token file, over IPv6 too, and pr
 
     // Wrong usage says so and sends nothing.
     const before = got.length
-    for (const args of [['scripts/publish-book.mjs'], ['scripts/publish-book.mjs', spec, '--approval', 'x']]) {
+    for (const args of [['scripts/kdp-cli.mjs', 'publish'], ['scripts/kdp-cli.mjs', 'publish', spec, '--approval', 'x']]) {
       const r = await run(args, url)
       assert.equal(r.code, 2)
       assert.match(r.err, /Usage: npm run publish:book/)
     }
     assert.equal(got.length, before)
   } finally { await new Promise<void>((r) => v6.close(() => r())) }
+})
+
+test('scripts: exit code 0 only when the answer says it was done; a lost answer is an unknown outcome', async () => {
+  const token = (await loadOrCreateApiToken(path.join(dir, 'api-token'))).token
+  setRuntimeToken(token)
+  let answer: unknown = {}
+  const a = express()
+  installGuards(a, { ...base, apiToken: token })
+  a.use(express.json())
+  a.all(/.*/, (req, res) => {
+    if (answer === 'hang up') return void req.socket.destroy()
+    if (answer === 'cut off') { res.writeHead(200, { 'Content-Length': 500 }); res.write('{"published":'); return void setTimeout(() => req.socket.destroy(), 20) }
+    if (answer === 'no JSON') return void res.end('<html>')
+    res.json(answer)
+  })
+  const s = await serve(a)
+  const url = { KDP_API_URL: `http://127.0.0.1:${s.port}` }
+  const file = async (name: string, json: unknown) => { await fs.writeFile(path.join(dir, name), JSON.stringify(json)); return path.join(dir, name) }
+  const update = { titleId: 'B0FAKE0003', format: 'paperback', changes: { title: 'T' } }
+  const publish = ['scripts/kdp-cli.mjs', 'publish', await file('live.json', { format: 'paperback', titleId: 'B0FAKE0003', publish: true }), '--live']
+  const metadata = ['scripts/update-kdp-metadata.mjs', await file('one.json', { updates: [update] }), '--live']
+  const batch = ['scripts/update-kdp-metadata.mjs', await file('two.json', { updates: [update, update] }), '--live']
+  const create = ['scripts/kdp-cli.mjs', 'title-create', 'paperback', '--live']
+  const raw = ['scripts/kdp-cli.mjs', 'api', 'POST', '/api/kdp/pricing/update', '{"dryRun":false}']
+  const done = { dryRun: false, errors: [] }
+  try {
+    const cases: Array<[unknown, string[], number]> = [
+      [{ ...done, published: true }, publish, 0],
+      [{ ...done, published: false }, publish, 1],
+      [{ ...done, published: true, errors: ['x'] }, publish, 1],
+      [{ dryRun: true, errors: [] }, publish, 1],
+      [{ ...done, saved: true }, metadata, 0],
+      [{ ...done, saved: false }, metadata, 1],
+      [{ ...done, results: [{ saved: true, dryRun: false }], failed: 0 }, batch, 0],
+      [{ ...done, results: [{ saved: true, dryRun: false }, { saved: false, dryRun: false }], failed: 0 }, batch, 1],
+      [{ ...done, results: [], failed: 0, code: 'outcome_unknown' }, batch, 1],
+      [{ ...done, titleId: 'B0FAKE0004' }, create, 0],
+      [{ ...done, titleId: null }, create, 1],
+      [{ ...done, saved: true }, raw, 0],
+      [{ ...done, saved: false, errors: ['x'] }, raw, 1],
+      [{}, raw, 1],
+    ]
+    for (const [given, args, code] of cases) {
+      answer = given
+      const r = await run(args, url)
+      assert.equal(r.code, code, `${args.slice(1, 3).join(' ')} ${JSON.stringify(given)}: ${r.err}`)
+    }
+    for (const lost of ['hang up', 'cut off', 'no JSON']) {
+      answer = lost
+      const r = await run(publish, url)
+      assert.equal(r.code, 1)
+      assert.match(r.err, /outcome_unknown.*check the account by hand, do not repeat/, lost)
+    }
+    answer = 'hang up'
+    assert.equal((await run(['scripts/kdp-cli.mjs', 'status'], url)).err.includes('outcome_unknown'), false, 'a read changes nothing')
+  } finally { await s.close() }
 })
 
 test('client: the token never goes to a stranger on the port, nor to another machine', async () => {

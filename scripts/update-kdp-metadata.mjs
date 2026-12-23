@@ -9,7 +9,7 @@
  * "dryRun": true in the file keeps it a dry run, also with --live.
  */
 import fs from 'node:fs/promises'
-import { api, PUBLISH_TIMEOUT_MS } from './lib/apiClient.mjs'
+import { api, fail, PUBLISH_TIMEOUT_MS, report } from './lib/apiClient.mjs'
 
 async function main() {
   const args = process.argv.slice(2)
@@ -33,11 +33,8 @@ async function main() {
       : { updates, dryRun },
     timeoutMs: PUBLISH_TIMEOUT_MS,
   })
-  console.log(JSON.stringify(data, null, 2))
+  report(data, { live: !dryRun })
   if (dryRun) console.error(`Dry run: nothing was saved. ${args.includes('--live') ? 'Remove "dryRun": true from the file' : 'Add --live'} to save.`)
 }
 
-main().catch((e) => {
-  console.error(e instanceof Error ? e.message : e)
-  process.exit(1)
-})
+main().catch(fail)

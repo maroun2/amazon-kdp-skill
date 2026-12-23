@@ -5,7 +5,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { api, PUBLISH_TIMEOUT_MS, request } from './lib/apiClient.mjs'
+import { api, fail, PUBLISH_TIMEOUT_MS, report, request } from './lib/apiClient.mjs'
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const print = (value) => console.log(JSON.stringify(value, null, 2))
@@ -131,7 +131,7 @@ async function main() {
       process.exit(1)
     }
     const dryRun = !process.argv.includes('--live')
-    print(await api('/api/kdp/titles/create', { method: 'POST', body: { format, dryRun }, timeoutMs: PUBLISH_TIMEOUT_MS }))
+    report(await api('/api/kdp/titles/create', { method: 'POST', body: { format, dryRun }, timeoutMs: PUBLISH_TIMEOUT_MS }), { live: !dryRun })
     if (dryRun) console.error('Dry run: no title was created. Add --live to create one.')
     return
   }
@@ -145,23 +145,34 @@ async function main() {
       console.error(`Usage: ${cmd} TITLE_ID FORMAT`)
       process.exit(1)
     }
-    const result = await api(`/api/kdp/titles/${titleAction}`, {
+    report(await api(`/api/kdp/titles/${titleAction}`, {
       method: 'POST', body: { titleId, format }, timeoutMs: PUBLISH_TIMEOUT_MS,
-    })
-    print(result)
-    if (!result.success) process.exitCode = 1
+    }), { live: true })
     return
   }
 
+  // Dry run unless --live; "dryRun": true in the file keeps it one. With "publish": true
+  // the run stops with a code when an approval is missing. After "npm run approve -- CODE"
+  // the same command publishes, once. See docs/SECURITY-HARDENING.md.
   if (cmd === 'publish') {
-    const file = process.argv[3]
-    if (!file || file.startsWith('--')) {
-      console.error('Usage: publish spec.json [--live]')
-      process.exit(1)
+    const args = process.argv.slice(3)
+    const unknown = args.find((a) => a.startsWith('--') && a !== '--live')
+    const files = args.filter((a) => !a.startsWith('--'))
+    if (unknown || files.length !== 1) {
+      if (unknown) console.error(`Unknown option ${unknown}.`)
+      console.error('Usage: npm run publish:book -- spec.json [--live]')
+      process.exit(2)
     }
-    const spec = JSON.parse(await fs.readFile(path.resolve(file), 'utf8'))
-    const dryRun = !process.argv.includes('--live')
-    print(await api('/api/kdp/publish', { method: 'POST', body: { ...spec, dryRun }, timeoutMs: PUBLISH_TIMEOUT_MS }))
+    const spec = JSON.parse(await fs.readFile(path.resolve(files[0]), 'utf8'))
+    const dryRun = !args.includes('--live') || spec.dryRun === true
+    const data = await api('/api/kdp/publish', { method: 'POST', body: { ...spec, dryRun }, timeoutMs: PUBLISH_TIMEOUT_MS })
+    report(data, { live: !dryRun, publish: spec.publish === true })
+    if (dryRun) console.error(`Dry run: nothing was saved. ${args.includes('--live') ? 'Remove "dryRun": true from the file' : 'Add --live'} to save.`)
+    for (const approval of data.approvals ?? []) {
+      console.error(approval.approved
+        ? `\nAlready approved (${approval.code}):\n${approval.summary}`
+        : `\nTo allow exactly this, once: npm run approve -- ${approval.code}\n${approval.summary}`)
+    }
     return
   }
 
@@ -175,7 +186,8 @@ async function main() {
     }
     const text = input === undefined || input.trimStart().startsWith('{')
       ? input : await fs.readFile(input === '-' ? 0 : path.resolve(input), 'utf8')
-    print(await api(pathname, { method, body: text === undefined ? undefined : JSON.parse(text), timeoutMs: PUBLISH_TIMEOUT_MS }))
+    const body = text === undefined ? undefined : JSON.parse(text)
+    report(await api(pathname, { method, body, timeoutMs: PUBLISH_TIMEOUT_MS }), { live: body?.dryRun === false, publish: body?.publish === true })
     return
   }
 
@@ -183,7 +195,4 @@ async function main() {
   process.exit(1)
 }
 
-main().catch((e) => {
-  console.error(JSON.stringify({ code: e.code ?? 'unknown', error: e instanceof Error ? e.message : String(e), remedy: e.remedy }))
-  process.exit(1)
-})
+main().catch(fail)

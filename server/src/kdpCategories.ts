@@ -3,10 +3,10 @@ import { KdpClientError } from './kdpClient.js'
 import { setupPageUrl } from './kdpMetadata.js'
 import { kdpGoto } from './kdpHttp.js'
 import type { KdpBookFormat } from './metadataStore.js'
-import { bypassServerBusy, collectPageErrors } from './kdpWizard.js'
+import { bypassServerBusy, collectPageErrors, setupTargetFromUrl } from './kdpWizard.js'
 import { saveDraft } from './kdpUiHelpers.js'
-import { isGateError, requireDraftAccess } from './writeGate.js'
-import { ensureLanguageSelected } from './kdpMetadataUpdate.js'
+import { expectSame, isGateError, proveOutcome, requireDraftAccess } from './writeGate.js'
+import { ensureLanguageSelected, savedDetailsMismatches } from './kdpMetadataUpdate.js'
 
 /** Category path segments, e.g. ["Children's Books", "Humor"] or browse node IDs. */
 export type KdpCategorySpec =
@@ -18,6 +18,8 @@ export type KdpCategoryUpdateResult = {
   format: KdpBookFormat
   applied: number
   browseNodeIds: string[]
+  /** What the request asks for, as node ids, also in a dry run. */
+  wantedNodeIds: string[]
   errors: string[]
   saved: boolean
 }
@@ -236,12 +238,16 @@ export async function updateCategoriesOnPage(
   const persist = !dryRun && (options.persist ?? false)
   if (!dryRun) requireDraftAccess(page, 'change categories')
   const detailsUrl = setupPageUrl(format, titleId, 'details')
-  if (!page.url().includes(`/title-setup/${format}/`)) {
+  const at = setupTargetFromUrl(page.url())
+  const isOpen = titleId === 'new'
+    ? page.url().includes(`/title-setup/${format}/`) : at?.titleId === titleId && at.format === format && at.step === 'details'
+  if (!isOpen) {
     await kdpGoto(page, detailsUrl, { waitUntil: 'networkidle', timeout: 120_000 })
   }
   await bypassServerBusy(page)
 
-  await ensureAdultContentAnswered(page, options.isAdultContent ?? false)
+  // An answer about the book is never made up: without one in the request, the page keeps its own.
+  if (options.isAdultContent !== undefined) await ensureAdultContentAnswered(page, options.isAdultContent)
   if (options.language) {
     await ensureLanguageSelected(page, format, options.language)
   }
@@ -281,23 +287,26 @@ export async function updateCategoriesOnPage(
 
   const finalIds = await readBrowseNodeIds(page, format)
   const pageErrors = await collectPageErrors(page)
+  const wantedNodeIds = [...idCategories.map((c) => c.browseNodeId), ...browseIds]
+
+  // Also when the caller saves: it must not store, or publish, a book with fewer categories than asked for.
+  if (!dryRun) {
+    errors.push(...wantedNodeIds.filter((id) => !finalIds.includes(id)).map((id) => `category ${id} is not in the form`))
+    if (errors.length > 0 || finalIds.length === 0) {
+      throw new KdpClientError(`Categories were not saved: ${errors.join('; ') || 'none could be selected'}`)
+    }
+  }
 
   let saved = false
-  if (persist && finalIds.length > 0) {
-    try {
-      if (options.language) {
-        await ensureLanguageSelected(page, format, options.language)
-      }
-      const { ensureReleaseDateScheduled } = await import('./kdpCreateTitle.js')
-      await ensureReleaseDateScheduled(page)
-      await saveDraft(page)
+  if (persist) {
+    const { ensureReleaseDateScheduled } = await import('./kdpCreateTitle.js')
+    await ensureReleaseDateScheduled(page)
+    await saveDraft(page, titleId, format)
+    await proveOutcome(`Saving the categories of ${titleId} (${format})`, async () => {
       await page.waitForTimeout(2000)
-      saved = true
-    } catch (e) {
-      if (isGateError(e)) throw e
-      const msg = e instanceof Error ? e.message : 'Could not save categories on details page.'
-      errors.push(msg)
-    }
+      expectSame(await savedDetailsMismatches(page, titleId, format, {}, finalIds))
+    })
+    saved = true
   }
 
   return {
@@ -305,6 +314,7 @@ export async function updateCategoriesOnPage(
     format,
     applied: finalIds.length,
     browseNodeIds: finalIds.length > 0 ? finalIds : browseIds,
+    wantedNodeIds,
     errors: [...errors, ...pageErrors],
     saved,
   }

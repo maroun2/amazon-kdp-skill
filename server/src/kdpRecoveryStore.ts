@@ -8,11 +8,9 @@ export type RecoveryActionId =
   | 'ack_upload_interrupt'
   | 'schedule_release_date'
   | 'select_pdf_cover_upload'
-  | 'select_premium_color'
   | 'bypass_server_busy'
   | 'wait_processing'
   | 'reload_page'
-  | 'save_as_draft'
 
 export type RecoveryContext = 'details' | 'content' | 'pricing' | 'publish' | 'any'
 

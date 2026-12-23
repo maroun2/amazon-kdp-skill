@@ -20,15 +20,16 @@ import { atomicPrivateJson, OperationBusyError, readPrivateFile, withPrivateLock
  * can also run the approve command.
  */
 
-export type ApprovalAction = 'publish' | 'unpublish' | 'delete' | 'archive' | 'approve-proof'
-
-export const APPROVAL_ACTIONS: readonly ApprovalAction[] = [
+export const APPROVAL_ACTIONS = [
   'publish',
   'unpublish',
   'delete',
   'archive',
   'approve-proof',
-]
+  'assign-isbn',
+] as const
+
+export type ApprovalAction = (typeof APPROVAL_ACTIONS)[number]
 
 export type ApprovalIntent = {
   action: ApprovalAction
@@ -171,7 +172,7 @@ export function summarize(intent: ApprovalIntent): string {
     }
   }
   walk(intent.values, '')
-  if (intent.action === 'publish') lines.push('  Anything not listed goes live as it is saved in the draft now.')
+  if (intent.action === 'publish') lines.push('  "not checked" means the page did not show the value. It goes live as it is, like anything not listed.')
   if (lines.length === 1) lines.push('  (no values: the action applies to the book as it is)')
   return lines.join('\n')
 }
@@ -186,7 +187,7 @@ export class ApprovalRequiredError extends Error {
         '',
         summary,
         '',
-        `This changes a live Amazon listing. To allow exactly this, once:`,
+        `This changes your Amazon account. To allow exactly this, once:`,
         `  npm run approve -- ${approvalCode}`,
         'then run the same command again. See docs/SECURITY-HARDENING.md',
       ].join('\n'),
@@ -251,25 +252,6 @@ export async function peekApproval(intent: ApprovalIntent): Promise<void> {
     await write(data)
     throw error
   })
-}
-
-/**
- * Check several approvals at once, so a flow that needs two asks for both up front
- * instead of stopping halfway for the second.
- */
-export async function peekApprovals(intents: ApprovalIntent[]): Promise<void> {
-  const requests = []
-  for (const intent of intents) requests.push({ intent, ...(await requestApproval(intent)) })
-  const missing = requests.filter((r) => !r.approved)
-  if (missing.length === 1) await peekApproval(missing[0].intent)
-  if (missing.length > 1) {
-    throw new ApprovalRequiredError(
-      missing[0].intent,
-      missing.map((r) => r.code).join(' '),
-      missing.map((r) => `[${r.code}] ${r.summary}`).join('\n\n'),
-      `${missing.length} separate approvals are needed.`,
-    )
-  }
 }
 
 /** Spend the approval, or throw ApprovalRequiredError. Called from writeGate.ts only. */

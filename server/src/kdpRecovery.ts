@@ -1,7 +1,7 @@
 import type { Page } from 'playwright'
 import { ensureReleaseDateScheduled, setReleaseNow } from './kdpCreateTitle.js'
-import { saveContentPage, selectPdfCoverUploadOption } from './kdpContentWait.js'
-import { dismissKdpOverlays, saveDraft } from './kdpUiHelpers.js'
+import { selectPdfCoverUploadOption } from './kdpContentWait.js'
+import { dismissKdpOverlays } from './kdpUiHelpers.js'
 import { isGateError } from './writeGate.js'
 import { bypassServerBusy, collectPageErrors } from './kdpWizard.js'
 import {
@@ -42,6 +42,7 @@ const DEFAULT_PLAYBOOK: PlaybookRule[] = [
     actions: ['schedule_release_date'],
     contexts: ['details', 'publish', 'any'],
   },
+  // No entry saves: the step that is tried again saves by itself, after checking the book.
   // "Preview and approve" has no entry on purpose: approving a print proof is a
   // decision about the book and needs an approval, so no retry loop may make it.
   {
@@ -64,17 +65,12 @@ const DEFAULT_PLAYBOOK: PlaybookRule[] = [
     contexts: ['content', 'publish', 'any'],
   },
   {
-    pattern: /minimum of 72|only has \d+ page\(s\) but must have a minimum of 72/i,
-    actions: ['select_premium_color'],
-    contexts: ['content', 'publish', 'any'],
-  },
-  {
     pattern: /timeout.*exceeded|timed out waiting/i,
     actions: ['dismiss_overlays', 'reload_page', 'wait_processing'],
   },
   {
     pattern: /changes were not applied|could not save|could not click/i,
-    actions: ['dismiss_overlays', 'schedule_release_date', 'save_as_draft'],
+    actions: ['dismiss_overlays', 'schedule_release_date'],
     contexts: ['details', 'content', 'pricing', 'publish', 'any'],
   },
 ]
@@ -172,17 +168,6 @@ export async function executeRecoveryAction(
     case 'select_pdf_cover_upload':
       await selectPdfCoverUploadOption(page)
       break
-    case 'select_premium_color':
-      await page.evaluate(`(() => {
-        const el = document.querySelector('input[name="data[print_book][ink_and_paper]"][value="COLOR_COLOR"]')
-        if (el) {
-          el.checked = true
-          el.dispatchEvent(new Event('change', { bubbles: true }))
-          el.dispatchEvent(new Event('input', { bubbles: true }))
-        }
-      })()`)
-      await page.waitForTimeout(1500)
-      break
     case 'bypass_server_busy':
       await bypassServerBusy(page)
       break
@@ -192,13 +177,6 @@ export async function executeRecoveryAction(
     case 'reload_page':
       await page.reload({ waitUntil: 'networkidle', timeout: 120_000 }).catch(() => {})
       await page.waitForTimeout(2000)
-      break
-    case 'save_as_draft':
-      if (runCtx.step === 'content') {
-        await saveContentPage(page)
-      } else {
-        await saveDraft(page)
-      }
       break
   }
 }

@@ -44,7 +44,7 @@ const SCAN_BOOKSHELF_FN = fs.readFileSync(
 
 const FORMAT_ORDER: KdpBookFormat[] = ['kindle', 'paperback', 'hardcover']
 
-type ParsedDetails = {
+export type ParsedDetails = {
   title: string
   subtitle: string
   description: string
@@ -338,6 +338,18 @@ function stripHtml(html: string): string {
     .trim()
 }
 
+/** The details step in the shape the rest of the code uses. */
+export function detailsOf({ primaryAuthorFirstName, primaryAuthorLastName, ...details }: ParsedDetails) {
+  return {
+    ...details,
+    title: details.title.trim(),
+    subtitle: details.subtitle.trim(),
+    description: stripHtml(details.description),
+    primaryAuthor: { firstName: primaryAuthorFirstName, lastName: primaryAuthorLastName },
+  }
+}
+export type BookDetails = ReturnType<typeof detailsOf>
+
 export async function fetchBookMetadata(
   requestPage: Page,
   parsePage: Page,
@@ -364,7 +376,8 @@ export async function fetchBookMetadata(
     if (!details.title.trim()) throw new KdpClientError('KDP details form did not load; metadata was not saved.')
   }
 
-  const description = stripHtml(details.description)
+  const bookDetails = detailsOf(details)
+  const { description } = bookDetails
   const hasContent =
     Boolean(details.title.trim()) ||
     Boolean(details.subtitle.trim()) ||
@@ -428,28 +441,8 @@ export async function fetchBookMetadata(
   return {
     titleId: ref.titleId,
     format: ref.format,
-    title: details.title.trim() || '(untitled)',
-    subtitle: details.subtitle.trim(),
-    description,
-    language: details.language,
-    publishingStatus: details.publishingStatus,
-    primaryAuthor: {
-      firstName: details.primaryAuthorFirstName,
-      lastName: details.primaryAuthorLastName,
-    },
-    contributors: details.contributors,
-    publisherLabel: details.publisherLabel,
-    editionNumber: details.editionNumber,
-    seriesTitle: details.seriesTitle,
-    seriesNumber: details.seriesNumber,
-    categories: details.categories,
-    keywords: details.keywords,
-    readingInterestAgeMin: details.readingInterestAgeMin,
-    readingInterestAgeMax: details.readingInterestAgeMax,
-    homeMarketplace: details.homeMarketplace,
-    isPublicDomain: details.isPublicDomain,
-    isAdultContent: details.isAdultContent,
-    largePrint: details.largePrint,
+    ...bookDetails,
+    title: bookDetails.title || '(untitled)',
     isbn: content.isbn,
     imprint: content.imprint,
     trimSize: content.trimSize,

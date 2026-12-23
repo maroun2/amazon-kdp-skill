@@ -2,8 +2,9 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { BrowserContext, Locator, Page, Request } from 'playwright'
+import type { BrowserContext, ElementHandle, Locator, Page, Request } from 'playwright'
 import { type ApprovalIntent, consumeApproval, peekApproval } from './approvals.js'
+import { watchDraftRequests } from './draftRequests.js'
 
 /**
  * The write gate: the one place that decides whether this process may change a
@@ -23,8 +24,12 @@ import { type ApprovalIntent, consumeApproval, peekApproval } from './approvals.
  * which spends an approval for exactly this action, book, format and values
  * immediately before the click, and then lets one click through on one control.
  *
+ * After any click that Amazon may have acted on, only a value read back from a
+ * freshly loaded page counts as success: see proveOutcome().
+ *
  * What it does not stop: code in draft mode that builds the raw HTTP request
  * itself from inside a page (fetch, form.submit()). Nothing in this repo does.
+ * draftRequests.ts records such requests and can restrict them to a known list.
  */
 
 export type WriteAccess = 'read' | 'draft'
@@ -46,14 +51,44 @@ export class DraftSaveUnavailableError extends Error {
   }
 }
 
+/** Something was sent to Amazon and there is no proof of what it did. */
+export class OutcomeUnknownError extends Error {
+  readonly code = 'outcome_unknown'
+  constructor(readonly what: string, why: string) {
+    super(`${what}: the outcome is unknown (${why}). It may have gone through: check the account by hand, do not repeat.`)
+    this.name = 'OutcomeUnknownError'
+  }
+}
+
+/**
+ * Run the read-back that follows a write. Whatever goes wrong in it, a timeout, a
+ * sign-in page or a value that differs, the write itself was already sent.
+ */
+export async function proveOutcome<T>(what: string, read: () => Promise<T>): Promise<T> {
+  try { return await read() } catch (e) {
+    throw e instanceof OutcomeUnknownError ? e : new OutcomeUnknownError(what, e instanceof Error ? e.message : String(e))
+  }
+}
+
+/** Throw when a read-back differs. For use inside proveOutcome(). */
+export function expectSame(differences: string[]): void {
+  if (differences.length > 0) throw new Error(differences.join('; '))
+}
+
 /** Errors that must stop a flow. Retrying or "recovering" from them is never right. */
 export function isGateError(e: unknown): boolean {
   const code = e && typeof e === 'object' && 'code' in e ? String(e.code) : ''
-  return ['approval_required', 'approvals_invalid', 'write_blocked', 'draft_save_unavailable'].includes(code)
+  return ['approval_required', 'approvals_invalid', 'write_blocked', 'draft_save_unavailable', 'outcome_unknown'].includes(code)
 }
 
 type Blocked = { kind: 'click' | 'request'; what: string }
-type Gate = { access: WriteAccess; key: string; blocked: Blocked[] }
+type Gate = {
+  access: WriteAccess
+  key: string
+  blocked: Blocked[]
+  /** Requests sent until then may belong to an approved click. */
+  approvedUntil: number
+}
 
 const gates = new WeakMap<BrowserContext, Gate>()
 const GUARD_FN = fs.readFileSync(
@@ -86,7 +121,7 @@ function describeRequest(method: string, rawUrl: string): string {
 export async function installWriteGate(context: BrowserContext, access: WriteAccess = 'read'): Promise<void> {
   if (gates.has(context)) throw new Error('Write gate is already installed on this browser context.')
   if (context.pages().length > 0) throw new Error('Write gate must be installed before a page opens.')
-  const gate: Gate = { access, key: `__g${crypto.randomBytes(16).toString('hex')}`, blocked: [] }
+  const gate: Gate = { access, key: `__g${crypto.randomBytes(16).toString('hex')}`, blocked: [], approvedUntil: 0 }
   const report = `__r${crypto.randomBytes(16).toString('hex')}`
 
   await context.exposeBinding(report, (_source, hit: { event: string; label: string; url: string }) => {
@@ -118,6 +153,12 @@ export async function installWriteGate(context: BrowserContext, access: WriteAcc
     })
     // Never connected to the server, so nothing can be sent over one.
     await context.routeWebSocket(/.*/, () => {})
+  } else {
+    await watchDraftRequests(context, {
+      isRead: isReadOnlyRequest,
+      isApproved: () => Date.now() < gate.approvedUntil,
+      blocked: (what) => gate.blocked.push({ kind: 'request', what }),
+    })
   }
   gates.set(context, gate)
 }
@@ -167,6 +208,7 @@ export type ControlInfo = {
 type InPageGuard = {
   attach(): void
   describe(el: Element): ControlInfo
+  target(el: Element): Element
   sameControl(a: Element, b: Element): boolean
   arm(el: Element): void
   disarm(): void
@@ -216,7 +258,9 @@ export async function clickDraftControl(
         (candidate.byId && !wanted.isSave ? info.texts[0] ?? info.ids[0] : undefined)
       if (!label) continue
       const before = gate.blocked.length
-      await control.evaluate((el, k) => (window as unknown as GuardedWindow)[k].click(el), gate.key)
+      // Once the click was handed to the page, an error no longer means it did not happen.
+      await proveOutcome(`Click on "${label}"`, () =>
+        control.evaluate((el, k) => (window as unknown as GuardedWindow)[k].click(el), gate.key))
       await flush(page)
       if (gate.blocked.slice(before).some((b) => b.kind === 'click')) assertNoBlockedClicks(page.context())
       return label
@@ -236,35 +280,42 @@ async function flush(page: Page): Promise<void> {
 }
 
 /** Proof that an approval was spent for this flow. Only this module can make a valid one. */
-export type IrreversibleGrant = { readonly titleId: string }
-const grants = new WeakMap<IrreversibleGrant, { page: Page; expires: number }>()
+export type IrreversibleGrant = { readonly titleId: string; readonly action: string }
+const grants = new WeakMap<IrreversibleGrant, { page: Page; expires: number; confirm: Button }>()
 
-function makeGrant(page: Page, titleId: string): IrreversibleGrant {
-  const grant: IrreversibleGrant = Object.freeze({ titleId })
-  grants.set(grant, { page, expires: Date.now() + 2 * 60 * 1000 })
+function makeGrant(page: Page, { titleId, action }: ApprovalIntent, confirm: Button | undefined): IrreversibleGrant {
+  const grant: IrreversibleGrant = Object.freeze({ titleId, action })
+  if (confirm) grants.set(grant, { page, expires: Date.now() + 2 * 60 * 1000, confirm })
   return grant
 }
 
-function spendGrant(grant: IrreversibleGrant, page: Page): void {
+function spendGrant(grant: IrreversibleGrant, page: Page): Button {
   const record = grants.get(grant)
   if (!record || record.page !== page || Date.now() > record.expires) {
     throw new WriteBlockedError('The confirmation step has no valid approval behind it. Nothing was clicked.')
   }
   grants.delete(grant)
+  return record.confirm
 }
 
-export type IrreversibleClick = {
+type Button = {
   /** Must resolve to exactly one visible control. */
   control: Locator
   /** The control's own label must match, whatever the locator found. */
   label: RegExp
+}
+
+export type IrreversibleClick = Button & {
+  /** The "Are you sure?" button that this click opens. It must not be there before. */
+  confirm?: Button
   /** Last look at the page. Throw to stop; the approval is not spent. */
   precheck?: () => Promise<void>
 }
 
 /**
  * Press a control that changes a live book. The approval is spent here, directly
- * before the click, so no route, script or later caller can get past it.
+ * before the click, so no route, script or later caller can get past it. The one
+ * element that was checked is the one that is clicked, on the page it was checked on.
  * The click is never retried: after it, the outcome has to be read, not repeated.
  */
 export async function pressIrreversible(
@@ -275,26 +326,34 @@ export async function pressIrreversible(
   requireDraftAccess(page, `${intent.action} ${intent.titleId} (${intent.format})`)
   await peekApproval(intent)
   const control = await soleControl(page, click)
+  const url = page.url()
   await click.precheck?.()
-  await control.click({ trial: true, timeout: 15_000 })
+  if (click.confirm && await visibleCount(click.confirm.control) > 0) {
+    throw new WriteBlockedError('A confirmation dialog was already open. Nothing was clicked.')
+  }
+  await (await clickTarget(page, control)).click({ trial: true, timeout: 15_000 })
+  await requireSameControl(page, control, click.label, url)
   await consumeApproval(intent)
-  await armedClick(page, control)
-  return makeGrant(page, intent.titleId)
+  await armedClick(page, control, click.label, url, `${intent.action} ${intent.titleId} (${intent.format})`)
+  return makeGrant(page, intent, click.confirm)
 }
 
-/** The "Are you sure?" button that follows pressIrreversible(). One per approval. */
-export async function confirmIrreversible(
-  page: Page,
-  grant: IrreversibleGrant,
-  click: Omit<IrreversibleClick, 'precheck'>,
-): Promise<void> {
+/** The "Are you sure?" button that pressIrreversible() was told to expect. One per approval. */
+export async function confirmIrreversible(page: Page, grant: IrreversibleGrant): Promise<void> {
   requireDraftAccess(page, 'confirm')
+  const click = spendGrant(grant, page)
+  for (let waited = 0; await visibleCount(click.control) === 0 && waited < 15_000; waited += 250) await page.waitForTimeout(250)
   const control = await soleControl(page, click)
-  spendGrant(grant, page)
-  await armedClick(page, control)
+  await armedClick(page, control, click.label, page.url(), `Confirming ${grant.action} ${grant.titleId}`)
 }
 
-async function soleControl(page: Page, click: Pick<IrreversibleClick, 'control' | 'label'>): Promise<Locator> {
+async function visibleCount(control: Locator): Promise<number> {
+  let count = 0
+  for (const one of await control.all()) if (await one.isVisible().catch(() => false)) count++
+  return count
+}
+
+async function soleControl(page: Page, click: Button): Promise<Control> {
   const { key } = gateOf(page)
   await page.evaluate((k) => (window as unknown as GuardedWindow)[k].attach(), key)
   const found: Array<{ locator: Locator; info: ControlInfo }> = []
@@ -321,18 +380,46 @@ async function soleControl(page: Page, click: Pick<IrreversibleClick, 'control' 
     throw new WriteBlockedError(`Button reads "${info.texts[0] ?? ''}", expected ${click.label}. Nothing was clicked.`)
   }
   if (!info.enabled) throw new WriteBlockedError(`Button "${info.texts[0]}" is disabled. Nothing was clicked.`)
-  return locator
+  return await locator.elementHandle() as Control
 }
 
-async function armedClick(page: Page, control: Locator): Promise<void> {
+/** One element, not a locator: a locator could find another button the next time. */
+type Control = ElementHandle<Element>
+
+/** A control may be a button's label, which cannot be clicked itself. */
+async function clickTarget(page: Page, control: Control): Promise<Control> {
+  const { key } = gateOf(page)
+  return await control.evaluateHandle((el, k) => (window as unknown as GuardedWindow)[k].target(el), key) as Control
+}
+
+/** Fails when the page moved on or was redrawn since the control was checked. */
+async function requireSameControl(page: Page, control: Control, label: RegExp, url: string): Promise<void> {
+  const { key } = gateOf(page)
+  const info = await control.evaluate((el, k) =>
+    el.isConnected ? (window as unknown as GuardedWindow)[k].describe(el) : null, key).catch(() => null)
+  if (page.url() !== url || !info || !info.visible || !info.enabled || !info.texts.some((t) => label.test(t))) {
+    throw new WriteBlockedError(`The page or its button changed after it was checked (${label}). Nothing was clicked.`)
+  }
+}
+
+async function armedClick(page: Page, control: Control, label: RegExp, url: string, what: string): Promise<void> {
   const gate = gateOf(page)
+  await requireSameControl(page, control, label, url)
+  const target = await clickTarget(page, control)
   const before = gate.blocked.length
+  const swallowed = () => gate.blocked.slice(before).some((b) => b.kind === 'click')
   await control.evaluate((el, k) => (window as unknown as GuardedWindow)[k].arm(el), gate.key)
+  gate.approvedUntil = Date.now() + APPROVED_REQUESTS_MS
   try {
-    await control.click({ timeout: 15_000, noWaitAfter: true })
+    await target.click({ timeout: 15_000, noWaitAfter: true })
+  } catch (e) {
+    if (!swallowed()) throw new OutcomeUnknownError(what, `the click failed: ${e instanceof Error ? e.message.split('\n')[0] : e}`)
   } finally {
     // The document is gone if the click navigated; a new one starts disarmed.
     await page.evaluate((k) => (window as unknown as GuardedWindow)[k]?.disarm(), gate.key).catch(() => {})
   }
-  if (gate.blocked.slice(before).some((b) => b.kind === 'click')) assertNoBlockedClicks(page.context())
+  if (swallowed()) assertNoBlockedClicks(page.context())
 }
+
+/** How long after an approved click its requests are told apart from draft saves. */
+const APPROVED_REQUESTS_MS = 30_000

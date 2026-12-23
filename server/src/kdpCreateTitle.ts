@@ -5,7 +5,7 @@ import { setupPageUrl } from './kdpMetadata.js'
 import type { KdpBookFormat } from './metadataStore.js'
 import { bypassServerBusy, titleIdFromUrl } from './kdpWizard.js'
 import { dismissKdpOverlays } from './kdpUiHelpers.js'
-import { requireDraftAccess } from './writeGate.js'
+import { proveOutcome, requireDraftAccess } from './writeGate.js'
 
 const CREATE_URL = 'https://kdp.amazon.com/en_US/create'
 
@@ -15,6 +15,7 @@ const FORMAT_BUTTON: Record<KdpBookFormat, RegExp> = {
   hardcover: /^Create hardcover$/i,
 }
 
+/** Opens the form of a new title. Returns its id, or 'new' while KDP has not given it one. */
 export async function createTitleOnPage(
   page: Page,
   format: KdpBookFormat,
@@ -24,16 +25,14 @@ export async function createTitleOnPage(
   if (page.url().toLowerCase().includes('signin')) throw new KdpAuthError()
 
   const pattern = FORMAT_BUTTON[format]
-  await page.getByRole('button', { name: pattern }).click({ timeout: 30_000 })
-  await page.waitForLoadState('networkidle', { timeout: 120_000 })
-
-  const url = page.url()
-  if (!url.includes(`/title-setup/${format}/`)) {
-    throw new KdpClientError(`Expected ${format} setup page after create, got ${url}`)
-  }
-
-  const existing = titleIdFromUrl(url)
-  return existing ?? 'new'
+  const create = page.getByRole('button', { name: pattern })
+  await create.click({ trial: true, timeout: 30_000 })
+  return proveOutcome(`Creating a ${format} title`, async () => {
+    await create.click({ timeout: 30_000 })
+    await page.waitForURL((url) => url.href.includes(`/title-setup/${format}/`), { timeout: 120_000 })
+    await page.waitForLoadState('networkidle', { timeout: 120_000 }).catch(() => {})
+    return titleIdFromUrl(page.url()) ?? 'new'
+  })
 }
 
 export async function resolveTitleIdAfterSave(page: Page, format: KdpBookFormat): Promise<string> {

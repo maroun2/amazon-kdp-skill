@@ -3,12 +3,14 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Page } from 'playwright'
 import { KdpAuthError, KdpClientError } from './kdpClient.js'
-import { fetchBookMetadata, setupPageUrl, withKdpPage } from './kdpMetadata.js'
+import { type BookDetails, fetchBookMetadata, setupPageUrl, withKdpPage } from './kdpMetadata.js'
 import { kdpGoto } from './kdpHttp.js'
-import { kdpThrottle } from './kdpRateLimit.js'
 import { saveDraft } from './kdpUiHelpers.js'
-import { ensureReleaseDateScheduled } from './kdpCreateTitle.js'
+import { runBatch } from './batch.js'
+import { onFreshPage, readSavedDetails } from './bookState.js'
+import { ensureReleaseDateScheduled, resolveTitleIdAfterSave } from './kdpCreateTitle.js'
 import type { KdpCategorySpec } from './kdpCategories.js'
+import { collectPageErrors, setupTargetFromUrl } from './kdpWizard.js'
 import { gatherBlockers, runWithRecovery, type RecoveryAttempt } from './kdpRecovery.js'
 import {
   type KdpBookFormat,
@@ -16,6 +18,7 @@ import {
   patchBookInCache,
   readMetadataCache,
 } from './metadataStore.js'
+import { isGateError, OutcomeUnknownError, proveOutcome } from './writeGate.js'
 
 const FILL_DETAILS_FN = fs.readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), '../browser/fillBookDetails.js'),
@@ -64,6 +67,7 @@ export type KdpMetadataBatchUpdateResult = {
   results: KdpMetadataUpdateResult[]
   succeeded: number
   failed: number
+  code?: string
 }
 
 type FillResult = {
@@ -244,9 +248,9 @@ export async function ensureLanguageSelected(
   if (await dropdown.isVisible({ timeout: 2000 }).catch(() => false)) {
     await dropdown.click({ timeout: 5000 }).catch(() => {})
     await page.waitForTimeout(500)
-    const english = page.locator('a.a-dropdown-link').filter({ hasText: /^English$/i }).first()
-    if (await english.isVisible({ timeout: 2000 }).catch(() => false)) {
-      await english.click({ timeout: 5000 }).catch(() => {})
+    const wanted = page.locator('a.a-dropdown-link').filter({ hasText: new RegExp(`^\\s*${normalized.replace(/[^\p{L} ]/gu, '.')}\\s*$`, 'iu') }).first()
+    if (await wanted.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await wanted.click({ timeout: 5000 }).catch(() => {})
       await page.waitForTimeout(500)
     }
   }
@@ -257,67 +261,71 @@ export async function ensureLanguageSelected(
   await dismissKdpOverlays(page)
 }
 
-async function collectPageErrors(page: Page): Promise<string[]> {
-  return page.evaluate(`(() => {
-    const messages = new Set()
-    for (const el of document.querySelectorAll('.a-alert-error, .a-alert.a-alert-error')) {
-      const text = (el.textContent || '').replace(/\\s+/g, ' ').trim()
-      if (text && text.length < 500) messages.add(text)
-    }
-    for (const el of document.querySelectorAll('.field-error, [data-field-error="true"]')) {
-      const text = (el.textContent || '').replace(/\\s+/g, ' ').trim()
-      if (text && text.length < 300) messages.add(text)
-    }
-    return [...messages]
-  })()`) as Promise<string[]>
-}
-
 function keywordSlots(keywords: string[]): string[] {
   const slots = normalizeKeywords(keywords)
   while (slots.length < 7) slots.push('')
   return slots.slice(0, 7)
 }
 
-function stripHtml(html: string): string {
+/** Text a reader sees. KDP rewrites tags and entities when it stores a description. */
+function readableText(html: string): string {
+  const named: Record<string, string> = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", ndash: '–', mdash: '—', hellip: '…', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”' }
   return html
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/g, '&')
+    .replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (all, dec, hex, name) =>
+      dec ? String.fromCodePoint(Number(dec)) : hex ? String.fromCodePoint(parseInt(hex, 16)) : named[String(name).toLowerCase()] ?? all)
     .replace(/\s+/g, ' ')
     .trim()
 }
 
-export function changesApplied(book: KdpBookMetadata, changes: KdpMetadataChanges): boolean {
-  if (changes.largePrint !== undefined && book.largePrint !== changes.largePrint) return false
-  if (changes.title !== undefined && book.title.trim() !== changes.title.trim()) {
-    return false
-  }
-  if (changes.subtitle !== undefined && book.subtitle.trim() !== changes.subtitle.trim()) {
-    return false
-  }
-  if (changes.description !== undefined && book.description.trim() !== changes.description.trim()) {
-    return false
-  }
-  if (changes.descriptionHtml !== undefined) {
-    const expected = stripHtml(changes.descriptionHtml)
-    const actual = stripHtml(book.description)
-    if (!expected || !actual) return false
-    if (expected !== actual) return false
-  }
-  if (changes.seriesTitle !== undefined && book.seriesTitle.trim() !== changes.seriesTitle.trim()) {
-    return false
-  }
-  if (changes.seriesNumber !== undefined && book.seriesNumber.trim() !== changes.seriesNumber.trim()) {
-    return false
-  }
-  if (changes.keywords !== undefined) {
-    const expected = keywordSlots(changes.keywords)
-    const actual = keywordSlots(book.keywords)
-    for (let i = 0; i < 7; i++) {
-      if (expected[i].toLowerCase() !== actual[i].toLowerCase()) return false
+/** Differences between wanted metadata and what was read back from KDP. */
+export function metadataMismatches(book: BookDetails, changes: KdpMetadataChanges): string[] {
+  const problems: string[] = []
+  const compare = (name: string, wanted: string | undefined, actual: string, clean = (v: string) => v.replace(/\s+/g, ' ').trim()): void => {
+    if (wanted !== undefined && clean(wanted) !== clean(actual)) {
+      problems.push(`${name}: wanted "${clean(wanted).slice(0, 80)}", KDP shows "${clean(actual).slice(0, 80)}"`)
     }
   }
-  return true
+  const lower = (v: string) => v.trim().toLowerCase()
+  compare('title', changes.title, book.title)
+  compare('subtitle', changes.subtitle, book.subtitle)
+  compare('description', changes.descriptionHtml ?? changes.description, book.description, readableText)
+  compare('seriesTitle', changes.seriesTitle, book.seriesTitle)
+  compare('seriesNumber', changes.seriesNumber, book.seriesNumber)
+  compare('language', changes.language, book.language, lower)
+  compare('publisherLabel', changes.publisherLabel, book.publisherLabel)
+  compare('editionNumber', changes.editionNumber, book.editionNumber)
+  compare('readingInterestAgeMin', changes.readingInterestAgeMin, book.readingInterestAgeMin, lower)
+  compare('readingInterestAgeMax', changes.readingInterestAgeMax, book.readingInterestAgeMax, lower)
+  compare('primaryAuthor.firstName', changes.primaryAuthor?.firstName, book.primaryAuthor.firstName)
+  compare('primaryAuthor.lastName', changes.primaryAuthor?.lastName, book.primaryAuthor.lastName)
+  for (const flag of ['isPublicDomain', 'isAdultContent', 'largePrint'] as const) {
+    if (changes[flag] !== undefined) compare(flag, String(changes[flag]), String(book[flag]))
+  }
+  if (changes.keywords !== undefined) {
+    compare('keywords', keywordSlots(changes.keywords).join(' | '), keywordSlots(book.keywords).join(' | '), lower)
+  }
+  if (changes.contributors !== undefined) {
+    const list = (people: KdpBookMetadata['contributors']) => people.map((p) => `${p.role} ${p.firstName} ${p.lastName}`).join(' | ')
+    compare('contributors', list(changes.contributors), list(book.contributors), lower)
+  }
+  return problems
+}
+
+export const changesApplied = (book: KdpBookMetadata, changes: KdpMetadataChanges): boolean =>
+  metadataMismatches(book, changes).length === 0
+
+/** Differences between the wanted details and categories and what a freshly loaded page shows. */
+export async function savedDetailsMismatches(
+  page: Page, titleId: string, format: KdpBookFormat, changes: KdpMetadataChanges, categoryNodes?: string[],
+): Promise<string[]> {
+  if (!hasChanges(changes) && !categoryNodes) return []
+  const { book, nodes } = await readSavedDetails(page, titleId, format)
+  const differences = metadataMismatches(book, changes)
+  if (categoryNodes && [...nodes].sort().join() !== [...categoryNodes].sort().join()) {
+    differences.push(`categories: wanted ${categoryNodes.join(', ') || 'none'}, KDP shows ${nodes.join(', ') || 'none'}`)
+  }
+  return differences
 }
 
 async function finalizeMetadataSave(
@@ -326,43 +334,33 @@ async function finalizeMetadataSave(
   format: KdpBookFormat,
   changes: KdpMetadataChanges,
   fillResult: FillResult,
+  categoryNodes?: string[],
 ): Promise<KdpMetadataUpdateResult> {
-  const pageErrors = await filterActionablePageErrors(page, await collectPageErrors(page))
-  const parsePage = await page.context().newPage()
-  let refreshed: KdpBookMetadata | null = null
-  try {
-    refreshed = await fetchBookMetadata(page, parsePage, { titleId, format })
-  } finally {
-    await parsePage.close().catch(() => {})
-  }
-
-  if (refreshed && changesApplied(refreshed, changes)) {
-    await patchBookInCache(refreshed)
+  return proveOutcome(`Saving the details of ${titleId} (${format})`, async () => {
+    const pageErrors = await filterActionablePageErrors(page, await collectPageErrors(page))
+    // A new title gets its id with the first save.
+    const savedId = titleId === 'new' ? await resolveTitleIdAfterSave(page, format) : titleId
+    const differences = await savedDetailsMismatches(page, savedId, format, changes, categoryNodes)
+    // The cache is a convenience: a content page that cannot be read yet does not undo the save.
+    const book = await onFreshPage(page, (parse) => fetchBookMetadata(page, parse, { titleId: savedId, format })).catch(() => null)
+    if (book) await patchBookInCache(book)
     return {
-      titleId,
+      titleId: savedId,
       format,
       dryRun: false,
       filled: fillResult.filled,
       skipped: fillResult.skipped,
-      saved: true,
-      errors: [],
-      book: refreshed,
+      saved: differences.length === 0,
+      errors: differences.length === 0 ? [] : [...pageErrors, ...differences],
+      book,
     }
-  }
+  })
+}
 
-  return {
-    titleId,
-    format,
-    dryRun: false,
-    filled: fillResult.filled,
-    skipped: fillResult.skipped,
-    saved: false,
-    errors:
-      pageErrors.length > 0
-        ? pageErrors
-        : ['Changes were not applied on KDP. Re-read metadata did not match the requested update.'],
-    book: refreshed,
-  }
+/** A save that is not proven after the last try is an unknown outcome, not a failure. */
+function requireSaved(result: KdpMetadataUpdateResult): KdpMetadataUpdateResult {
+  if (result.saved) return result
+  throw new OutcomeUnknownError(`Saving the details of ${result.titleId} (${result.format})`, result.errors.join('; '))
 }
 
 function isKnownStaleDetailsWarning(message: string): boolean {
@@ -497,46 +495,8 @@ export async function updateBookMetadata(
 
   const dryRun = options.dryRun ?? true
 
-  return withKdpPage(async (page) => {
-    await openDetailsPageWithRetry(page, format, titleId)
-
-    if (changes.language) {
-      await ensureLanguageSelected(page, format, changes.language)
-    }
-
-    const fillResult = await fillDetailsPage(page, format, changes)
-
-    if (fillResult.skipped.length > 0 && fillResult.filled.length === 0) {
-      throw new KdpClientError(
-        `Could not find editable fields on KDP: ${fillResult.skipped.join(', ')}`,
-      )
-    }
-
-    if (dryRun) {
-      return {
-        titleId,
-        format,
-        dryRun: true,
-        filled: fillResult.filled,
-        skipped: fillResult.skipped,
-        saved: false,
-        errors: [],
-        book: null,
-      }
-    }
-
-    if (changes.language) {
-      await ensureLanguageSelected(page, format, changes.language)
-    }
-
-    await saveDraft(page)
-
-    if (page.url().toLowerCase().includes('signin')) {
-      throw new KdpAuthError()
-    }
-
-    return finalizeMetadataSave(page, titleId, format, changes, fillResult)
-  }, { access: dryRun ? 'read' : 'draft' })
+  return withKdpPage((page) => updateBookMetadataOnPage(page, titleId, format, changes, dryRun),
+    { access: dryRun ? 'read' : 'draft' })
 }
 
 export async function updateBookMetadataBatch(
@@ -552,45 +512,23 @@ export async function updateBookMetadataBatch(
   }
 
   const dryRun = options.dryRun ?? true
-  const results: KdpMetadataUpdateResult[] = []
+  const { results, code } = await withKdpPage((page) => runBatch(updates,
+    (u) => updateBookMetadataOnPage(page, u.titleId, u.format, u.changes, dryRun),
+    (u, error): KdpMetadataUpdateResult =>
+      ({ titleId: u.titleId, format: u.format, dryRun, filled: [], skipped: [], saved: false, errors: [error], book: null })),
+  { access: dryRun ? 'read' : 'draft' })
+  const good = results.filter((r) => r.saved || (dryRun && r.filled.length > 0)).length
+  return { dryRun, results, succeeded: good, failed: results.length - good, code }
+}
 
-  await withKdpPage(async (page) => {
-    for (let i = 0; i < updates.length; i++) {
-      const update = updates[i]
-      if (i > 0) {
-        await kdpThrottle()
-      }
-      try {
-        const result = await updateBookMetadataOnPage(
-          page,
-          update.titleId,
-          update.format,
-          update.changes,
-          dryRun,
-        )
-        results.push(result)
-      } catch (e) {
-        if (e instanceof KdpAuthError) throw e
-        results.push({
-          titleId: update.titleId,
-          format: update.format,
-          dryRun,
-          filled: [],
-          skipped: [],
-          saved: false,
-          errors: [e instanceof Error ? e.message : 'Update failed.'],
-          book: null,
-        })
-      }
-    }
-  }, { access: dryRun ? 'read' : 'draft' })
-
-  return {
-    dryRun,
-    results,
-    succeeded: results.filter((r) => r.saved || (dryRun && r.filled.length > 0)).length,
-    failed: results.filter((r) => !r.saved && !(dryRun && r.filled.length > 0)).length,
+/** The form must take every value. Otherwise a save would store only a part of the request. */
+async function fillAllDetails(page: Page, format: KdpBookFormat, changes: KdpMetadataChanges, dryRun: boolean): Promise<FillResult> {
+  if (changes.language) await ensureLanguageSelected(page, format, changes.language)
+  const fillResult = await fillDetailsPage(page, format, changes)
+  if (fillResult.skipped.length > 0 && (fillResult.filled.length === 0 || !dryRun)) {
+    throw new KdpClientError(`Could not find editable fields: ${fillResult.skipped.join(', ')}. Nothing was saved.`)
   }
+  return fillResult
 }
 
 export async function updateBookMetadataOnPage(
@@ -601,44 +539,15 @@ export async function updateBookMetadataOnPage(
   dryRun: boolean,
   options: { skipOpen?: boolean } = {},
 ): Promise<KdpMetadataUpdateResult> {
-  if (!options.skipOpen) {
-    await openDetailsPageWithRetry(page, format, titleId)
-  }
+  if (!options.skipOpen) await openDetailsPageWithRetry(page, format, titleId)
+  const { filled, skipped } = await fillAllDetails(page, format, changes, dryRun)
+  if (dryRun) return { titleId, format, dryRun: true, filled, skipped, saved: false, errors: [], book: null }
 
-  const fillResult = await fillDetailsPage(page, format, changes)
-
-  if (fillResult.skipped.length > 0 && fillResult.filled.length === 0) {
-    throw new KdpClientError(
-      `Could not find editable fields: ${fillResult.skipped.join(', ')}`,
-    )
-  }
-
-  if (dryRun) {
-    return {
-      titleId,
-      format,
-      dryRun: true,
-      filled: fillResult.filled,
-      skipped: fillResult.skipped,
-      saved: false,
-      errors: [],
-      book: null,
-    }
-  }
-
-  if (changes.language) {
-    await ensureLanguageSelected(page, format, changes.language)
-  }
-
-  await saveDraft(page)
-
-  if (page.url().toLowerCase().includes('signin')) {
-    throw new KdpAuthError()
-  }
-
-  return finalizeMetadataSave(page, titleId, format, changes, fillResult)
+  await saveDraft(page, titleId, format)
+  return requireSaved(await finalizeMetadataSave(page, titleId, format, changes, { filled, skipped }))
 }
 
+/** Save details and categories together. Tries again only while a fresh page shows that KDP did not take them. */
 export async function saveDetailsOnPage(
   page: Page,
   titleId: string,
@@ -646,47 +555,50 @@ export async function saveDetailsOnPage(
   changes: KdpMetadataChanges,
   options: { categories?: KdpCategorySpec[] } = {},
 ): Promise<KdpMetadataUpdateResult> {
+  let saveSent = false
   const { result, recoveryLog } = await runWithRecovery(
     page,
     { step: 'details', language: changes.language },
     async () => {
-      if (!page.url().includes('/details')) {
+      // An earlier attempt may have ended on another step, or on another book.
+      const at = setupTargetFromUrl(page.url())
+      const isOpen = titleId === 'new'
+        ? page.url().includes('/details') : at?.titleId === titleId && at.format === format && at.step === 'details'
+      if (!isOpen) {
         await openDetailsPageWithRetry(page, format, titleId)
       }
       await ensureReleaseDateScheduled(page)
-      if (changes.language) {
-        await ensureLanguageSelected(page, format, changes.language)
-      }
+      const fillResult = await fillAllDetails(page, format, changes, false)
+      let categoryNodes: string[] | undefined
       if (options.categories?.length) {
         const { updateCategoriesOnPage } = await import('./kdpCategories.js')
-        await updateCategoriesOnPage(page, titleId, format, options.categories, {
-          isAdultContent: changes.isAdultContent ?? false,
+        const chosen = await updateCategoriesOnPage(page, titleId, format, options.categories, {
+          isAdultContent: changes.isAdultContent,
           language: changes.language,
           persist: false,
         })
+        categoryNodes = chosen.browseNodeIds
       }
-      const fillResult = await fillDetailsPage(page, format, changes)
-      await saveDraft(page)
+      saveSent = true
+      await saveDraft(page, titleId, format)
       await page.waitForTimeout(5000)
-      if (page.url().toLowerCase().includes('signin')) {
-        throw new KdpAuthError()
-      }
-      return finalizeMetadataSave(page, titleId, format, changes, fillResult)
+      return finalizeMetadataSave(page, titleId, format, changes, fillResult, categoryNodes)
     },
     {
-      maxAttempts: 5,
+      // Saving a title that has no id yet a second time could create a second one.
+      maxAttempts: titleId === 'new' ? 1 : 5,
       verify: async (r) => r.saved,
       collectErrors: async (p, err) => {
         const extra = err instanceof Error ? [err.message] : err ? [String(err)] : []
         return gatherBlockers(p, extra)
       },
     },
-  )
+  ).catch((e) => {
+    if (!saveSent || isGateError(e)) throw e
+    throw new OutcomeUnknownError(`Saving the details of ${titleId} (${format})`, e instanceof Error ? e.message : String(e))
+  })
 
-  return {
-    ...result,
-    recoveryLog: recoveryLog.length > 0 ? recoveryLog : undefined,
-  }
+  return { ...requireSaved(result), recoveryLog: recoveryLog.length > 0 ? recoveryLog : undefined }
 }
 
 export async function findBookInCache(

@@ -14,7 +14,7 @@ const find = (pattern: RegExp, allowed = /$^/): string[] => files.flatMap((f) =>
 
 test('no KDP title ids or ASINs except made-up ones', () => {
   // A KDP id mixes digits and letters; made-up ones say so or are all zeros.
-  assert.deepEqual(find(/\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{10,14}\b/g, /TITLE|EXAMPLE|^B0+\d$|^A0+/), [])
+  assert.deepEqual(find(/\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{10,14}\b/g, /TITLE|EXAMPLE|FAKE|^B0+\d$|^A0+/), [])
 })
 
 test('no home directories of real people', () => {

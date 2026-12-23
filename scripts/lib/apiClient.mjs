@@ -57,7 +57,7 @@ function send(url, { method = 'GET', headers = {}, body, timeoutMs = PUBLISH_TIM
     }, (res) => {
       const chunks = []
       res.on('data', (chunk) => chunks.push(chunk))
-      res.on('error', reject)
+      res.on('error', (e) => reject(Object.assign(e, { sent: true })))
       res.on('end', () => {
         const buffer = Buffer.concat(chunks)
         const status = res.statusCode ?? 500
@@ -71,7 +71,7 @@ function send(url, { method = 'GET', headers = {}, body, timeoutMs = PUBLISH_TIM
       })
     })
     req.on('error', (e) => reject(e.code === 'ECONNREFUSED'
-      ? new Error(`No KDP server at ${url.origin}. Start it with "npm run server:start".`) : e))
+      ? new Error(`No KDP server at ${url.origin}. Start it with "npm run server:start".`) : Object.assign(e, { sent: true })))
     req.on('timeout', () => req.destroy(new Error(`No answer from ${url.origin} within ${Math.round(timeoutMs / 1000)} s.`)))
     if (body) req.write(body)
     req.end()
@@ -102,7 +102,8 @@ export async function request(pathname, { method = 'GET', body, timeoutMs } = {}
   }
   const token = readApiToken()
   verified ??= proveServer(API_BASE, token)
-  await verified
+  // Nothing but the challenge has been sent when this fails.
+  await verified.catch((e) => { throw Object.assign(e, { sent: false }) })
   return send(url, {
     method,
     timeoutMs,
@@ -114,14 +115,70 @@ export async function request(pathname, { method = 'GET', body, timeoutMs } = {}
   })
 }
 
+/** The request was sent, but nothing says what it did. */
+function outcomeUnknown(pathname, why) {
+  return Object.assign(
+    new Error(`${pathname}: the outcome is unknown (${why}). It may have gone through: check the account by hand, do not repeat.`),
+    { code: 'outcome_unknown' },
+  )
+}
+
 /** JSON call. Throws an Error with the server's message, code and status. */
-export async function api(pathname, options) {
-  const res = await request(pathname, options)
-  const data = res.json()
+export async function api(pathname, options = {}) {
+  const writes = (options.method ?? 'GET') !== 'GET' && options.body?.dryRun !== true
+  let res
+  try { res = await request(pathname, options) } catch (e) {
+    if (writes && e.sent) throw outcomeUnknown(pathname, e.message)
+    throw e
+  }
+  let data
+  try { data = JSON.parse(res.buffer.toString('utf8')) } catch {
+    if (writes) throw outcomeUnknown(pathname, `HTTP ${res.status} without a readable answer`)
+    throw new Error(`HTTP ${res.status} without a readable answer`)
+  }
   if (!res.ok) {
     throw Object.assign(new Error(data.error || `HTTP ${res.status}`), {
       code: data.code ?? 'unknown', status: res.status, remedy: data.remedy,
     })
   }
   return data
+}
+
+/**
+ * Why an answer with HTTP 200 is still no success, or null. A live run counts only
+ * when the answer says so: with a missing or false "saved", "published" and so on
+ * it failed.
+ */
+export function failureOf(data, { live = false, publish = false } = {}) {
+  if (data.code) return data.code
+  if (data.errors?.length) return data.errors.join('; ')
+  if (data.failed > 0) return `${data.failed} failed`
+  if (data.success === false) return 'not done'
+  if (live) {
+    if (data.dryRun) return 'the server answered with a dry run'
+    if (publish && data.published !== true) return 'not published'
+    if (Array.isArray(data.results)) {
+      const failed = data.results.map((r) => failureOf(r, { live })).filter(Boolean)
+      if (failed.length > 0) return failed.join('; ')
+    } else if (data.saved === false || data.uploaded === false) {
+      return 'not saved'
+    } else if (![data.titleId, data.saved, data.uploaded, data.published, data.success].some(Boolean)) {
+      return 'the answer does not say that anything was saved'
+    }
+  }
+  return null
+}
+
+/** Print the answer and set the exit code from it. */
+export function report(data, wanted) {
+  console.log(JSON.stringify(data, null, 2))
+  const failure = failureOf(data, wanted)
+  if (!failure) return
+  console.error(`Failed: ${failure}`)
+  process.exitCode = 1
+}
+
+export function fail(e) {
+  console.error(JSON.stringify({ code: e.code ?? 'unknown', error: e instanceof Error ? e.message : String(e), remedy: e.remedy }))
+  process.exit(1)
 }

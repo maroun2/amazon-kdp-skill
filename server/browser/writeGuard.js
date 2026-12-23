@@ -62,6 +62,9 @@
     if (text(/^(?:un)?archive\b/i) || id(/archive[-_]title/i)) return true
     if (text(/^delete (?:the |this )?(?:paperback|hardcover|e-?book|kindle|title|draft|book)/i)) return true
     if (id(/(?:print|kindle|digital|hardcover)_delete|delete-title/i)) return true
+    // KDP does not take an assigned ISBN back.
+    if (text(/^(?:get (?:a )?free (?:kdp )?isbn|assign (?:me )?(?:a )?(?:free )?(?:kdp )?isbn)/i)) return true
+    if (id(/isbn.*(?:btn|button)/i)) return true
     if (text(/^approve\b/i) || chainOf(root).some((el) => /printpreview_approve/i.test(el.id))) return true
     if (/\/bookshelf/i.test(location.pathname) && root.closest(DIALOG) &&
       text(/^(?:ok|yes|confirm|delete|remove|continue|submit)\b/i)) return true
@@ -76,8 +79,8 @@
   }
 
   const isSave = ({ texts, ids }) =>
-    texts.some((value) => /\bsave\b|^create (?:paperback|hardcover|(?:kindle )?e-?book)|\bisbn\b|^launch previewer/i.test(value)) ||
-    ids.some((value) => /(?:^|[-_])save(?:[-_]|$)|isbn.*(?:btn|button)|print-preview.*announce/i.test(value))
+    texts.some((value) => /\bsave\b|^create (?:paperback|hardcover|(?:kindle )?e-?book)|^launch previewer/i.test(value)) ||
+    ids.some((value) => /(?:^|[-_])save(?:[-_]|$)|print-preview.*announce/i.test(value))
 
   const inspect = (el) => {
     const root = rootOf(el)
@@ -92,6 +95,12 @@
     }
     const facets = facetsOf(root)
     return { root, facets, irreversible: isIrreversible(root, facets), save: isSave(facets) }
+  }
+
+  /** The element that takes the click. In Amazon's buttons an input lies over the label. */
+  const targetOf = (el) => {
+    const { root } = inspect(el)
+    return root.matches('.a-button') ? root.querySelector('input, button, a') || root : root
   }
 
   const onEvent = (event) => {
@@ -131,12 +140,12 @@
             !root.querySelector('input:disabled, button:disabled'),
         }
       },
+      target: targetOf,
       sameControl: (a, b) => inspect(a).root === inspect(b).root,
       arm: (el) => { attach(); armed = inspect(el).root },
       disarm: () => { armed = null },
       click: (el) => {
-        const root = inspect(el).root
-        const target = root.matches('.a-button') ? root.querySelector('input, button, a') || root : root
+        const target = targetOf(el)
         target.scrollIntoView({ block: 'center' })
         target.click()
       },

@@ -3,9 +3,10 @@ import path from 'node:path'
 import type { Locator } from 'playwright'
 import { SESSION_DIR } from './config.js'
 import { atomicPrivateJson, withPrivateLock } from './privateState.js'
-import { requireDraftAccess } from './writeGate.js'
-import { setupTargetFromUrl } from './kdpWizard.js'
-import { identifyFile, recordUploadedFile } from './uploadLedger.js'
+import { proveOutcome, requireDraftAccess } from './writeGate.js'
+import { requireBookPage } from './kdpUiHelpers.js'
+import type { KdpBookFormat } from './metadataStore.js'
+import { type FileIdentity, recordUploadedFile, stageFile } from './uploadLedger.js'
 
 export const UPLOAD_LIMIT = 20
 export const UPLOAD_WINDOW_MS = 60 * 60 * 1000
@@ -30,12 +31,18 @@ export async function reserveUpload(): Promise<void> {
     await atomicPrivateJson(file, reserveInWindow(times, Date.now()))
   })
 }
-/** Every upload goes through here: draft access, hourly quota, then a record of what was sent. */
-export async function uploadFile(input: Locator, filePath: string, kind: 'interior' | 'cover'): Promise<void> {
+/**
+ * Every upload goes through here: draft access, hourly quota, then a record of what
+ * was sent. Returns the name KDP must show for it. The caller has to prove that.
+ */
+export async function uploadFile(input: Locator, filePath: string, kind: 'interior' | 'cover', titleId: string, format: KdpBookFormat): Promise<FileIdentity> {
   requireDraftAccess(input.page(), 'upload a file')
-  const target = setupTargetFromUrl(input.page().url())
-  const identity = await identifyFile(filePath)
-  await reserveUpload()
-  await input.setInputFiles(filePath)
-  if (target) await recordUploadedFile(target.titleId, target.format, kind, identity)
+  requireBookPage(input.page(), titleId, format)
+  const staged = await stageFile(filePath)
+  try { await reserveUpload() } catch (e) { await staged.remove(); throw e }
+  // The browser may read the copy until the upload is over.
+  input.page().context().once('close', () => void staged.remove())
+  await recordUploadedFile(titleId, format, kind, staged.identity)
+  await proveOutcome(`Upload of ${staged.identity.file}`, () => input.setInputFiles(staged.path))
+  return staged.identity
 }

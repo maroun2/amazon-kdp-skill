@@ -25,7 +25,7 @@
     "metadata:analyze": "node scripts/kdp-cli.mjs metadata-analyze",
     "sync:book": "node scripts/kdp-cli.mjs sync-book",
     "update:metadata": "node scripts/update-kdp-metadata.mjs",
-    "publish:book": "node scripts/publish-book.mjs",
+    "publish:book": "node scripts/kdp-cli.mjs publish",
     "approve": "tsx scripts/kdp-approve.ts",
     "approve-proof": "tsx scripts/approve-proof.ts",
     "uploader:to-publish": "tsx scripts/kdp-uploader-to-publish.ts",
@@ -44,8 +44,8 @@
     "test:session-safety": "tsx --test scripts/test-session-safety.ts",
     "test:auth-recovery": "tsx --test scripts/test-auth-recovery.ts",
     "typecheck": "tsc --noEmit",
-    "test:offline": "tsx --test scripts/test-repo-clean.ts scripts/test-server-authz.ts scripts/test-write-gate.ts scripts/test-write-approvals.ts scripts/test-session-safety.ts scripts/test-print-content.ts scripts/test-print-upload.ts scripts/test-auth-recovery.ts",
-    "test:write-gate": "tsx --test scripts/test-write-gate.ts scripts/test-write-approvals.ts",
+    "test:offline": "tsx --test scripts/test-repo-clean.ts scripts/test-server-authz.ts scripts/test-write-gate.ts scripts/test-write-approvals.ts scripts/test-outcomes.ts scripts/test-session-safety.ts scripts/test-print-content.ts scripts/test-print-upload.ts scripts/test-auth-recovery.ts",
+    "test:write-gate": "tsx --test scripts/test-write-gate.ts scripts/test-write-approvals.ts scripts/test-outcomes.ts",
     "test:server-authz": "tsx --test scripts/test-server-authz.ts"
   },
   "dependencies": {
