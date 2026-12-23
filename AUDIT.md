@@ -143,7 +143,7 @@ no actionable error, no cookie-import alternative. Availability issue, not a sec
 
 Shell-quoted interpolation of a path that comes from local test config. Not reachable from the HTTP
 API and not attacker-controlled in normal use, but it is a shell-injection shape that should be
-`spawnSync` with an argv array (as `scripts/upload-staging-all.ts:17` already does correctly).
+`spawnSync` with an argv array.
 
 ---
 

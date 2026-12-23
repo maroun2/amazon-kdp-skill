@@ -20,14 +20,14 @@ process.env.KDP_SESSION_DIR = dir
 process.env.KDP_APPROVALS_FILE = path.join(dir, 'approvals.json')
 for (const k of ['KDP_API_TOKEN', 'KDP_BIND_HOST', 'KDP_CORS_ORIGINS', 'KDP_ALLOWED_HOSTS', 'KDP_ALLOW_NETWORK', 'KDP_API_URL']) delete process.env[k]
 
-const { assertSafeBindConfig, installGuards, isLoopbackBind, parseHostHeader, setRuntimeToken } = await import('../server/src/httpAuth.js')
+const { installGuards, parseHostHeader, setRuntimeToken } = await import('../server/src/httpAuth.js')
 const { loadOrCreateApiToken } = await import('../server/src/apiToken.js')
 const { approveRequest, consumeApproval, listApprovals, requestApproval, revokeRequest, ApprovalRequiredError } = await import('../server/src/approvals.js')
 type Intent = Parameters<typeof consumeApproval>[0]
 
 const TOKEN = 'correct-horse-battery-staple-0123456789'
 const AUTH = { Authorization: `Bearer ${TOKEN}` }
-const base = { bindHost: '127.0.0.1', apiToken: TOKEN, networkOptIn: '', allowedOrigins: [] as string[], allowedHosts: [] as string[] }
+const base = { apiToken: TOKEN, allowedOrigins: [] as string[] }
 const { app, parsePricingUpdateBody, parsePublishBody, parseUpdateBody } = await import('../server/src/app.js')
 
 type Res = { status: number; headers: http.IncomingHttpHeaders; body: any }
@@ -78,18 +78,21 @@ async function serve(a: express.Express): Promise<{ port: number; close: () => P
 
 test.after(async () => { await fs.rm(dir, { recursive: true, force: true }) })
 
-test('bind policy: loopback by default; a network bind needs its own token and an explicit opt-in', () => {
-  for (const h of ['127.0.0.1', '127.0.0.5', 'localhost', '::1']) assert.equal(isLoopbackBind(h), true, h)
-  for (const h of ['0.0.0.0', '::', '192.168.1.5', '203.0.113.7', '127.0.0.999', '127.evil.example']) assert.equal(isLoopbackBind(h), false, h)
-  const net = { ...base, bindHost: '0.0.0.0' }
-  assert.throws(() => assertSafeBindConfig({ ...net, apiToken: '' }), /KDP_API_TOKEN[\s\S]*KDP_ALLOW_NETWORK/)
-  assert.throws(() => assertSafeBindConfig({ ...net, bindHost: '::', apiToken: '', networkOptIn: 'behind-tls' }), /KDP_API_TOKEN/)
-  assert.throws(() => assertSafeBindConfig(net), /KDP_ALLOW_NETWORK=behind-tls/)
-  assert.throws(() => assertSafeBindConfig({ ...net, networkOptIn: 'yes' }), /behind-tls/)
-  assert.throws(() => assertSafeBindConfig({ ...net, apiToken: 'short', networkOptIn: 'behind-tls' }), /at least 32/)
-  assert.throws(() => assertSafeBindConfig({ ...base, apiToken: 'short' }), /at least 32/)
-  assert.doesNotThrow(() => assertSafeBindConfig({ ...net, networkOptIn: 'behind-tls' }))
-  assert.doesNotThrow(() => assertSafeBindConfig({ ...base, apiToken: '' }), 'the token file is created after this check')
+test('loopback only: the server has no network mode, and settings of the old one stop it', async () => {
+  const start = (env: Record<string, string>) => run(['--import', 'tsx', 'server/src/index.ts'],
+    { KDP_SESSION_DIR: path.join(dir, 'server'), KDP_SERVER_PORT: '0', ...env }, /listening on/)
+  const old = { KDP_BIND_HOST: '0.0.0.0', KDP_ALLOW_NETWORK: 'behind-tls', KDP_API_TOKEN: TOKEN }
+  const [refused, proxy, short, plain] = await Promise.all([
+    start(old), start({ KDP_ALLOWED_HOSTS: 'kdp.example.org' }), start({ KDP_API_TOKEN: 'short' }), start({}),
+  ])
+  for (const r of [refused, proxy]) {
+    assert.equal(r.code, 1, r.out)
+    assert.match(r.err, /this machine only[\s\S]*SSH tunnel/)
+    assert.equal(r.out.includes('listening'), false)
+  }
+  assert.equal(short.code, 1)
+  assert.match(short.err, /at least 32/)
+  assert.match(plain.out, /listening on http:\/\/127\.0\.0\.1:[1-9]\d*/, plain.err)
 })
 
 test('Host header: only exact host[:port] parses, so nothing can hide behind an IPv6 bracket', () => {
@@ -166,9 +169,9 @@ test('guards: empty allowlist reflects no origin at all', async () => {
   } finally { await s.close() }
 })
 
-test('guards: token required on every route, wrong/missing refused, KDP_ALLOWED_HOSTS honoured', async () => {
+test('guards: token required on every route, wrong/missing refused, other Host names too', async () => {
   const a = express()
-  installGuards(a, { ...base, allowedHosts: ['kdp.internal'] })
+  installGuards(a, base)
   a.get('/x', (_req, res) => res.json({ ok: true }))
   const s = await serve(a)
   try {
@@ -177,7 +180,7 @@ test('guards: token required on every route, wrong/missing refused, KDP_ALLOWED_
     assert.equal((await request(s.port, 'GET', '/x', { headers: { Authorization: `Bearer ${TOKEN}` } })).status, 200)
     assert.equal((await request(s.port, 'GET', '/x', { headers: { 'X-KDP-Token': TOKEN } })).status, 200)
     const proxied = await request(s.port, 'GET', '/x', { headers: { Authorization: `Bearer ${TOKEN}`, Host: 'kdp.internal:8443' } })
-    assert.equal(proxied.status, 200)
+    assert.equal(proxied.body.code, 'forbidden_host')
   } finally { await s.close() }
 
   // Without any configured token the server serves nobody, on loopback too.
@@ -232,7 +235,63 @@ test('approvals: bound to action, title, format and values; single-use, expiring
   data.records.find((r: { code: string }) => r.code === forged).values = { pricing: { listPriceUsd: '1.00' } }
   await fs.writeFile(file, JSON.stringify(data))
   await assert.rejects(approveRequest(forged), /altered/)
+  await fs.unlink(file)
+  await code(intent())
   assert.equal((await fs.stat(file)).mode & 0o077, 0, 'approvals file must be private')
+})
+
+test('approvals file: anything but a private regular file with valid records is refused, not read as empty', async () => {
+  const file = process.env.KDP_APPROVALS_FILE!
+  const intent: Intent = { action: 'archive', titleId: 'B0FAKE0010', format: 'paperback', values: {} }
+  await fs.rm(file, { force: true })
+  await approveRequest((await requestApproval(intent)).code)
+  const good = await fs.readFile(file, 'utf8')
+  const refused = async (why: RegExp, what: string) => {
+    const before = await fs.lstat(file)
+    for (const use of [() => listApprovals(), () => consumeApproval(intent), () => requestApproval(intent)]) {
+      await assert.rejects(use(), (e: Error & { code?: string }) => e.code === 'approvals_invalid' && why.test(e.message), what)
+    }
+    assert.equal((await fs.lstat(file)).ino, before.ino, `${what}: left as it is`)
+    await fs.rm(file, { recursive: true, force: true })
+  }
+
+  await fs.rename(file, `${file}.real`)
+  await fs.symlink(`${file}.real`, file)
+  await refused(/symbolic link/, 'link')
+  await fs.mkdir(file)
+  await refused(/regular file/, 'directory')
+  for (const mode of [0o644, 0o620, 0o606]) {
+    await fs.writeFile(file, good)
+    await fs.chmod(file, mode)
+    await refused(/other users/, mode.toString(8))
+  }
+
+  const put = async (text: string) => { await fs.writeFile(file, text, { mode: 0o600 }) }
+  const record = () => JSON.parse(good) as { version: number; records: Array<Record<string, unknown>> }
+  const broken: Array<[string, string]> = [
+    ['garbage', '{"version":2,'], ['empty', ''], ['old version', '{"version":1,"tickets":[]}'], ['no records', '{"version":2}'],
+  ]
+  const later = new Date(Date.now() + 90 * 24 * 3600_000).toISOString()
+  for (const [field, value] of [['code', 'x'], ['action', 'anything'], ['titleId', 5], ['format', null], ['values', []],
+    ['fingerprint', 'f'.repeat(64)], ['approvedAt', true], ['approvedAt', 'soon'], ['usedAt', undefined], ['expiresAt', later],
+    ['titleId', 'B0FAKE0011']] as const) {
+    const data = record()
+    data.records[0][field] = value
+    broken.push([`${field}=${String(value)}`, JSON.stringify(data)])
+  }
+  const twice = record()
+  twice.records.push(twice.records[0])
+  broken.push(['same code twice', JSON.stringify(twice)])
+  for (const [what, text] of broken) { await put(text); await refused(/not a valid approvals file|altered/, what) }
+
+  await put(good)
+  await consumeApproval(intent)
+  // The lock file is not followed through a link either.
+  await fs.rm(`${file}.lock`)
+  await fs.symlink(path.join(dir, 'elsewhere'), `${file}.lock`)
+  await assert.rejects(requestApproval(intent), /symbolic link/)
+  await assert.rejects(fs.stat(path.join(dir, 'elsewhere')))
+  await fs.rm(`${file}.lock`)
 })
 
 test('real app: no token no answer; destructive routes need an approval, which survives a failure before the click', async () => {
@@ -298,12 +357,12 @@ test('real app: publish, create and categories', async () => {
 })
 
 /** Run a script as a user would, against a stub or the real app. */
-function run(args: string[], env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> {
+function run(args: string[], env: Record<string, string>, stopAt?: RegExp): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, args, { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
     let out = ''
     let err = ''
-    child.stdout.on('data', (c) => (out += c))
+    child.stdout.on('data', (c) => { out += c; if (stopAt?.test(out)) child.kill() })
     child.stderr.on('data', (c) => (err += c))
     child.on('close', (code) => resolve({ code, out, err }))
   })
@@ -360,7 +419,7 @@ test('scripts: documented usage works with the token file, over IPv6 too, and pr
   } finally { await new Promise<void>((r) => v6.close(() => r())) }
 })
 
-test('client: the token never goes to a stranger on the port, nor over plain http to another machine', async () => {
+test('client: the token never goes to a stranger on the port, nor to another machine', async () => {
   await loadOrCreateApiToken(path.join(dir, 'api-token'))
   const headers: http.IncomingHttpHeaders[] = []
   const squatter = http.createServer((req, res) => { headers.push(req.headers); res.setHeader('Content-Type', 'application/json'); res.end('{"proof":"00","ok":true}') })
@@ -380,15 +439,17 @@ test('client: the token never goes to a stranger on the port, nor over plain htt
     assert.match(named.err, /No KDP server at http:\/\/127\.0\.0\.1/)
     assert.equal(headers.length, 1)
     const far = await run(['scripts/kdp-cli.mjs', 'status'], { KDP_API_URL: 'http://192.0.2.1:3001' })
-    assert.match(far.err, /plain http/)
+    assert.match(far.err, /SSH tunnel/)
+    const tls = await run(['scripts/kdp-cli.mjs', 'status'], { KDP_API_URL: 'https://kdp.example.org' })
+    assert.match(tls.err, /SSH tunnel/)
   } finally { await new Promise<void>((r) => squatter.close(() => r())) }
 })
 
 test('approve command: approves by code, shows the values, refuses nonsense', async () => {
   const cli = (...args: string[]) => run(['node_modules/tsx/dist/cli.mjs', 'scripts/kdp-approve.ts', ...args], {})
-  const intent: Intent = { action: 'publish', titleId: 'B0CLI00001', format: 'kindle', values: { pricing: { listPriceUsd: '4.99' } } }
+  const intent: Intent = { action: 'publish', titleId: 'B0FAKE0009', format: 'kindle', values: { pricing: { listPriceUsd: '4.99' } } }
   const { code } = await requestApproval(intent)
-  const [shown, wrong, long] = await Promise.all([cli('show', code), cli('delete', 'B0CLI00001', 'kindle'), cli(code, '--ttl', '9999')])
+  const [shown, wrong, long] = await Promise.all([cli('show', code), cli('delete', 'B0FAKE0009', 'kindle'), cli(code, '--ttl', '9999')])
   assert.match(shown.out, /waiting for approval[\s\S]*listPriceUsd: 4\.99/)
   assert.equal(wrong.code, 2)
   assert.equal(long.code, 2)

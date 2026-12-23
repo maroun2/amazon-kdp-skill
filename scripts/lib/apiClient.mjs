@@ -5,12 +5,11 @@
  * user (api-token in the session directory). It is never taken from an argument
  * or a spec file, and never printed. Before it is sent, the server has to prove
  * that it knows the same token, so another program listening on the port gets
- * nothing. Over plain http it is sent to this machine only.
+ * nothing. It is sent to this machine only; for another one use an SSH tunnel.
  */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
-import https from 'node:https'
 import path from 'node:path'
 import { sessionDir } from './sessionPaths.mjs'
 
@@ -48,11 +47,9 @@ export function readApiToken() {
 
 function send(url, { method = 'GET', headers = {}, body, timeoutMs = PUBLISH_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
-    const transport = url.protocol === 'https:' ? https : http
-    const req = transport.request({
-      protocol: url.protocol,
+    const req = http.request({
       hostname: socketHost(url),
-      port: url.port || (url.protocol === 'https:' ? 443 : 80),
+      port: url.port || 80,
       path: url.pathname + url.search,
       method,
       headers: { Host: url.host, ...headers, ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}) },
@@ -100,9 +97,8 @@ async function proveServer(base, token) {
 /** Raw response; use api() for JSON. */
 export async function request(pathname, { method = 'GET', body, timeoutMs } = {}) {
   const url = new URL(`${API_BASE}${pathname}`)
-  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('KDP_API_URL must start with http:// or https://.')
-  if (url.protocol === 'http:' && !isLoopback(socketHost(url))) {
-    throw new Error('KDP_API_URL points to another machine over plain http. Use https or an SSH tunnel: the token would be readable on the way.')
+  if (url.protocol !== 'http:' || !isLoopback(socketHost(url))) {
+    throw new Error('KDP_API_URL must be http://127.0.0.1:PORT. To reach another machine, open an SSH tunnel to its port and use that address.')
   }
   const token = readApiToken()
   verified ??= proveServer(API_BASE, token)

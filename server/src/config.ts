@@ -9,30 +9,17 @@ const repoRoot = path.resolve(__dirname, '../..')
 export const PORT = Number(process.env.KDP_SERVER_PORT || 3001)
 
 /**
- * Interface to listen on. Loopback by default: this server drives a live,
- * MFA-satisfied Amazon session and can publish and delete books, so it must not
- * be reachable from the network unless someone says so (and sets a token).
+ * The only address this server listens on. It drives a live, MFA-satisfied Amazon
+ * session and can publish and delete books. From another machine use an SSH tunnel.
  */
-export const BIND_HOST = process.env.KDP_BIND_HOST?.trim() || '127.0.0.1'
+export const BIND_HOST = '127.0.0.1'
 
 /**
  * Token required on every request. Normally empty here: the server then creates
  * one in API_TOKEN_FILE at startup, and local clients read that file. Setting
- * KDP_API_TOKEN overrides it, and is mandatory for a network bind.
+ * KDP_API_TOKEN overrides it.
  */
 export const API_TOKEN = (process.env.KDP_API_TOKEN || '').trim()
-
-/** Must be exactly "behind-tls" before the server binds a non-loopback address. */
-export const NETWORK_OPT_IN = (process.env.KDP_ALLOW_NETWORK || '').trim()
-
-/**
- * Extra Host header values accepted on a loopback bind (comma separated, with or
- * without port), for a reverse proxy that forwards its own hostname.
- */
-export const ALLOWED_HOSTS = (process.env.KDP_ALLOWED_HOSTS || '')
-  .split(',')
-  .map((h) => h.trim().toLowerCase())
-  .filter(Boolean)
 
 /**
  * Browser origins allowed to call the API. Empty by default: every bundled

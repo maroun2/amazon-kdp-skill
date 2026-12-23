@@ -36,9 +36,12 @@ npm run title:delete -- TITLE_ID paperback   # the same command now goes through
 approval cannot drift to another book or price.
 
 **What it does not buy:** proof that a person was there. A program that can run the tool can also
-run `npm run approve`. For a real barrier, run approvals as another user and point
-`KDP_APPROVALS_FILE` at a file the agent can read but not write; the agent must then not be able
-to change this code either.
+run `npm run approve`, or write the approvals file itself.
+
+**The approvals file** must be a regular file of the same user, not a link, closed to other users
+(mode 0600), and hold only valid records whose values match their fingerprint. Otherwise every
+command that needs it stops with `approvals_invalid`. The file is left as it is, so you can look at
+it. Remove it afterwards and ask for the approvals again.
 
 ## Draft saves
 
@@ -87,43 +90,24 @@ If the token file is ever readable by others, the server replaces it at the next
 A program running as your own user can read the token and the Amazon session. Nothing here
 protects against that.
 
-## Network access
+## Use from another machine
 
-The server listens on `127.0.0.1` only. To use it from another machine, prefer an SSH tunnel. It
-needs no change here:
+The server listens on `127.0.0.1` only. There is no setting to change that, and it does not start
+if `KDP_BIND_HOST`, `KDP_ALLOW_NETWORK` or `KDP_ALLOWED_HOSTS` from an older version is still set.
+Remote use goes through an SSH tunnel, which adds the encryption and the login that this server
+does not have:
 
 ```bash
 ssh -N -L 3001:127.0.0.1:3001 user@host    # then, on your machine:
 KDP_API_TOKEN=... npm run status           # the token from the host's api-token file
 ```
 
-With a TLS proxy on the same host, keep the default bind address and name the proxy's host:
-
-```bash
-KDP_ALLOWED_HOSTS=kdp.example.org          # server; the proxy forwards to 127.0.0.1:3001
-KDP_API_URL=https://kdp.example.org        # client, together with KDP_API_TOKEN
-```
-
-```
-kdp.example.org {
-    reverse_proxy 127.0.0.1:3001
-}
-```
-
-Only if the proxy runs elsewhere, for example in another container, listen on a network address.
-The server then refuses to start unless both are set:
-
-- `KDP_API_TOKEN`, 32 characters or more (`openssl rand -hex 32`)
-- `KDP_ALLOW_NETWORK=behind-tls`, by which you confirm that the port can be reached only through
-  the TLS proxy. The server itself speaks plain http, so without TLS the token and your book data
-  can be read on the way. Block the port for everyone but the proxy.
-
-The client refuses to send the token over plain http to another machine.
+The client sends the token to loopback addresses only.
 
 ## Other request checks
 
-- `Host` must be exactly `localhost`, `127.x.x.x` or `[::1]`, with an optional port, or be listed in
-  `KDP_ALLOWED_HOSTS`. Anything else gets `forbidden_host`. This applies to a loopback bind.
+- `Host` must be exactly `localhost`, `127.x.x.x` or `[::1]`, with an optional port. Anything else
+  gets `forbidden_host`.
 - A request with an `Origin` that is not in `KDP_CORS_ORIGINS` gets `forbidden_origin` before any
   handler runs. The list is empty by default.
 

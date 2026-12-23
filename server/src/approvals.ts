@@ -1,7 +1,6 @@
 import crypto from 'node:crypto'
-import fs from 'node:fs/promises'
 import { APPROVALS_FILE } from './config.js'
-import { atomicPrivateJson, OperationBusyError, withPrivateLock } from './privateState.js'
+import { atomicPrivateJson, OperationBusyError, readPrivateFile, withPrivateLock } from './privateState.js'
 
 /**
  * Approvals for actions that change a live book.
@@ -77,20 +76,45 @@ export function fingerprint(intent: ApprovalIntent): string {
   return crypto.createHash('sha256').update(canonicalJson({ action, titleId, format, values })).digest('hex')
 }
 
-async function read(): Promise<ApprovalsFile> {
-  let raw: string
-  try {
-    raw = await fs.readFile(APPROVALS_FILE, 'utf8')
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { version: 2, records: [] }
-    throw e
+/**
+ * The approvals file is not what this tool writes. Treating it as empty would hide
+ * that someone changed it, so nothing is approved, spent or written until a person looked.
+ */
+export class ApprovalsInvalidError extends Error {
+  readonly code = 'approvals_invalid'
+  constructor(why: string) {
+    super(`${why} No approval was read or used. Look at ${APPROVALS_FILE}, then remove it and ask for the approvals again.`)
+    this.name = 'ApprovalsInvalidError'
   }
-  try {
-    const parsed = JSON.parse(raw) as ApprovalsFile
-    // Version 1 held bearer tickets that were not bound to values. They are void.
-    if (parsed?.version === 2 && Array.isArray(parsed.records)) return parsed
-  } catch { /* unreadable: no approvals */ }
-  return { version: 2, records: [] }
+}
+
+const isTime = (value: unknown): value is string => typeof value === 'string' && !Number.isNaN(Date.parse(value))
+const isText = (value: unknown): value is string => typeof value === 'string' && value !== ''
+
+function checkRecord(value: unknown): ApprovalRecord {
+  const r = value as ApprovalRecord
+  const shape = r && typeof r === 'object' && CODE.test(String(r.code)) && isApprovalAction(r.action) &&
+    isText(r.titleId) && isText(r.format) && r.values && typeof r.values === 'object' && !Array.isArray(r.values) &&
+    isTime(r.requestedAt) && isTime(r.expiresAt) && [r.approvedAt, r.usedAt].every((t) => t === null || isTime(t)) &&
+    !(r.usedAt && !r.approvedAt)
+  // No approval can last longer than approveRequest() allows.
+  const limit = shape ? Date.parse(r.approvedAt ?? r.requestedAt) + (r.approvedAt ? MAX_TTL_MS : REQUEST_TTL_MS) : 0
+  if (!shape || Date.parse(r.expiresAt) > limit) throw new ApprovalsInvalidError('This is not a valid approvals file.')
+  // The values are what the person read; make sure they are what will be matched.
+  if (fingerprint(r) !== r.fingerprint) throw new ApprovalsInvalidError(`Request ${r.code} was altered.`)
+  return r
+}
+
+async function read(): Promise<ApprovalsFile> {
+  const found = await readPrivateFile(APPROVALS_FILE).catch((e: Error) => { throw new ApprovalsInvalidError(e.message) })
+  if (!found) return { version: 2, records: [] }
+  if (found.exposed) throw new ApprovalsInvalidError('The approvals file could be read or changed by other users.')
+  let parsed: ApprovalsFile
+  try { parsed = JSON.parse(found.text) } catch { throw new ApprovalsInvalidError('This is not a valid approvals file.') }
+  if (parsed?.version !== 2 || !Array.isArray(parsed.records)) throw new ApprovalsInvalidError('This is not a valid approvals file.')
+  const records = parsed.records.map(checkRecord)
+  if (new Set(records.map((r) => r.code)).size !== records.length) throw new ApprovalsInvalidError('This is not a valid approvals file.')
+  return { version: 2, records }
 }
 
 const live = (r: ApprovalRecord, now = Date.now()): boolean => new Date(r.expiresAt).getTime() > now
@@ -124,6 +148,7 @@ async function exclusive<T>(fn: (data: ApprovalsFile) => Promise<T>): Promise<T>
 }
 
 /** Short, unambiguous to read aloud, and not a secret. */
+const CODE = /^[A-Z2-9]{6}$/
 function newCode(taken: Set<string>): string {
   const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
   for (;;) {
@@ -272,8 +297,6 @@ export async function approveRequest(code: string, ttlMs = DEFAULT_TTL_MS): Prom
     if (record.usedAt) throw new Error(`Request ${record.code} was already approved and used.`)
     if (record.approvedAt) throw new Error(`Request ${record.code} is already approved until ${record.expiresAt}.`)
     if (!live(record)) throw new Error(`Request ${record.code} expired. Run the command again to get a new code.`)
-    // The values are what the person read; make sure they are what will be matched.
-    if (fingerprint(record) !== record.fingerprint) throw new Error(`Request ${record.code} was altered. Not approved.`)
     const now = Date.now()
     record.approvedAt = new Date(now).toISOString()
     record.expiresAt = new Date(now + ttlMs).toISOString()

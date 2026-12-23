@@ -33,7 +33,7 @@ above: the page swallows the click, and `clickDraftControl()` never picks such a
 | Save prices | `POST /pricing/update`, `/batch`, `publish:book --live` | `saveDraft()` → `clickDraftControl()`; "Save and Continue" is never used on this page |
 | Save categories | `POST /categories/update`, `publish:book --live` | `requireDraftAccess()` in `kdpCategories.ts`, then `saveDraft()` |
 | Save content page, assign free ISBN | `POST /content/upload`, `publish:book --live` | `clickDraftControl()` |
-| Upload a file | `POST /content/upload`, `/batch`, `publish:book --live`, `upload:print-content`, `scripts/upload-*staging*.ts --live` | `uploadFile()` in `uploadQuota.ts` |
+| Upload a file | `POST /content/upload`, `/batch`, `publish:book --live`, `upload:print-content` | `uploadFile()` in `uploadQuota.ts` |
 | Create an empty title | `POST /titles/create`, `title:create --live`, `publish:book --live` with `create` | `requireDraftAccess()` in `kdpCreateTitle.ts` |
 
 ## Everything else

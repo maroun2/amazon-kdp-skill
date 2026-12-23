@@ -49,7 +49,7 @@ export class DraftSaveUnavailableError extends Error {
 /** Errors that must stop a flow. Retrying or "recovering" from them is never right. */
 export function isGateError(e: unknown): boolean {
   const code = e && typeof e === 'object' && 'code' in e ? String(e.code) : ''
-  return ['approval_required', 'write_blocked', 'draft_save_unavailable'].includes(code)
+  return ['approval_required', 'approvals_invalid', 'write_blocked', 'draft_save_unavailable'].includes(code)
 }
 
 type Blocked = { kind: 'click' | 'request'; what: string }

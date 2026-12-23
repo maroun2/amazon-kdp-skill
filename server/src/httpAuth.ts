@@ -3,7 +3,7 @@ import net from 'node:net'
 import cors from 'cors'
 import type express from 'express'
 import { MIN_TOKEN_LENGTH } from './apiToken.js'
-import { ALLOWED_HOSTS, ALLOWED_ORIGINS, API_TOKEN, BIND_HOST, NETWORK_OPT_IN } from './config.js'
+import { ALLOWED_ORIGINS, API_TOKEN, BIND_HOST } from './config.js'
 
 /**
  * Guards on the way in.
@@ -19,20 +19,14 @@ import { ALLOWED_HOSTS, ALLOWED_ORIGINS, API_TOKEN, BIND_HOST, NETWORK_OPT_IN } 
  */
 
 export type AuthConfig = {
-  bindHost: string
   /** Empty means not configured yet, and then nothing is served. */
   apiToken: string
-  networkOptIn: string
   allowedOrigins: readonly string[]
-  allowedHosts: readonly string[]
 }
 
 export const defaultAuthConfig = (): AuthConfig => ({
-  bindHost: BIND_HOST,
   apiToken: API_TOKEN,
-  networkOptIn: NETWORK_OPT_IN,
   allowedOrigins: ALLOWED_ORIGINS,
-  allowedHosts: ALLOWED_HOSTS,
 })
 
 let runtimeToken = ''
@@ -49,11 +43,6 @@ const resolve = (source: ConfigSource): AuthConfig => (typeof source === 'functi
 const LOOPBACK_NAMES = new Set(['localhost', '::1', '[::1]'])
 const isLoopbackIpv4 = (host: string): boolean => net.isIPv4(host) && host.startsWith('127.')
 
-export function isLoopbackBind(host: string): boolean {
-  const h = host.trim().toLowerCase()
-  return LOOPBACK_NAMES.has(h) || isLoopbackIpv4(h)
-}
-
 /** Timing-safe compare that does not leak length. */
 function tokenMatches(presented: string, expected: string): boolean {
   const a = crypto.createHash('sha256').update(presented).digest()
@@ -69,77 +58,48 @@ function presentedToken(req: express.Request): string | null {
   return null
 }
 
-/**
- * Refuse to start in a configuration that exposes the account to the network.
- * Called before listen() so a mistake is a startup failure, not a quiet risk.
- * A token alone is not enough: this server speaks plain http, so on a network
- * the token itself could be read. Hence the separate opt-in that names TLS.
- */
-export function assertSafeBindConfig(cfg: AuthConfig = defaultAuthConfig()): void {
-  if (cfg.apiToken && cfg.apiToken.length < MIN_TOKEN_LENGTH) {
+/** Settings of the former network mode. Whoever still sets one expects remote access that no longer exists. */
+const REMOVED_SETTINGS = ['KDP_BIND_HOST', 'KDP_ALLOW_NETWORK', 'KDP_ALLOWED_HOSTS']
+
+/** Called before listen(), so a mistake is a startup failure, not a surprise later. */
+export function assertSafeStart(env: NodeJS.ProcessEnv = process.env): void {
+  if (API_TOKEN && API_TOKEN.length < MIN_TOKEN_LENGTH) {
     throw new Error(`Refusing to start: KDP_API_TOKEN must have at least ${MIN_TOKEN_LENGTH} characters. Try: openssl rand -hex 32`)
   }
-  if (isLoopbackBind(cfg.bindHost)) return
-  const missing = [
-    !cfg.apiToken && '  - KDP_API_TOKEN: a long random secret you distribute yourself (openssl rand -hex 32)',
-    cfg.networkOptIn !== 'behind-tls' &&
-      '  - KDP_ALLOW_NETWORK=behind-tls: confirms that a TLS proxy is the only way to reach this port',
-  ].filter(Boolean)
-  if (missing.length === 0) return
-  throw new Error(
-    [
-      `Refusing to start: KDP_BIND_HOST is "${cfg.bindHost}", which is reachable from the network.`,
-      'This server can publish and delete books on a live Amazon account.',
-      '',
-      'Keep the default (127.0.0.1) and use an SSH tunnel, or set:',
-      ...missing,
-      '',
-      'See "Network access" in docs/SECURITY-HARDENING.md',
-    ].join('\n'),
-  )
+  const set = REMOVED_SETTINGS.filter((name) => env[name]?.trim() && env[name].trim() !== BIND_HOST)
+  if (set.length > 0) {
+    throw new Error(
+      `Refusing to start: ${set.join(', ')} is set, but this server listens on this machine only. ` +
+        'Unset it and use an SSH tunnel. See "Use from another machine" in docs/SECURITY-HARDENING.md',
+    )
+  }
 }
 
 /**
  * Split a Host header. Null for anything that is not exactly host[:port], so
  * "[::1].evil.example" or "[::1]evil" cannot pass as an IPv6 loopback address.
  */
-export function parseHostHeader(header: string): { name: string; withPort: string } | null {
+export function parseHostHeader(header: string): { name: string } | null {
   const withPort = header.trim().toLowerCase()
   const match = withPort.match(/^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::(\d{1,5}))?$/)
   if (!match || (match[2] !== undefined && Number(match[2]) > 65535)) return null
   if (match[1].startsWith('[') && !net.isIPv6(match[1].slice(1, -1))) return null
-  return { name: match[1], withPort }
+  return { name: match[1] }
 }
 
 /**
  * DNS-rebinding guard. A page on evil.example can re-point its own DNS name at
  * 127.0.0.1 and then talk to a loopback-only server as "same origin", sending no
  * Origin header on plain GETs. The browser still sends `Host: evil.example`, so
- * on a loopback bind only loopback names (and KDP_ALLOWED_HOSTS) are served.
- * Not applied to a deliberate network bind, where the token is the control.
+ * only loopback names are served.
  */
-export function hostGuard(source: ConfigSource = activeAuthConfig): express.RequestHandler {
+export function hostGuard(): express.RequestHandler {
   return (req, res, next) => {
-    const cfg = resolve(source)
-    const extra = new Set(cfg.allowedHosts)
-    if (!isLoopbackBind(cfg.bindHost)) return next()
     const host = req.get('host')
-    const parsed = host ? parseHostHeader(host) : null
-    if (parsed) {
-      const { name, withPort } = parsed
-      if (
-        LOOPBACK_NAMES.has(name) ||
-        isLoopbackIpv4(name) ||
-        extra.has(name) ||
-        extra.has(withPort)
-      ) {
-        return next()
-      }
-    }
+    const name = host ? parseHostHeader(host)?.name : undefined
+    if (name && (LOOPBACK_NAMES.has(name) || isLoopbackIpv4(name))) return next()
     res.status(403).json({
-      error:
-        `Host "${host ?? ''}" refused: this server is bound to loopback. ` +
-        'Add it to KDP_ALLOWED_HOSTS if a reverse proxy forwards it.',
+      error: `Host "${host ?? ''}" refused: this server answers to this machine only.`,
       code: 'forbidden_host',
     })
   }
@@ -200,7 +160,7 @@ export function tokenGuard(source: ConfigSource = activeAuthConfig): express.Req
 /** Install every guard, in order, ahead of any route. */
 export function installGuards(app: express.Express, source: ConfigSource = activeAuthConfig): void {
   const { allowedOrigins } = resolve(source)
-  app.use(hostGuard(source))
+  app.use(hostGuard())
   // Empty allowlist = no cross-origin access. `origin: true` would echo any caller.
   app.use(cors({ origin: allowedOrigins.length > 0 ? [...allowedOrigins] : false, credentials: true }))
   app.use(originGuard(source))

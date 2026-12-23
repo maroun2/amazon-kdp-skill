@@ -44,7 +44,7 @@
     "test:session-safety": "tsx --test scripts/test-session-safety.ts",
     "test:auth-recovery": "tsx --test scripts/test-auth-recovery.ts",
     "typecheck": "tsc --noEmit",
-    "test:offline": "tsx --test scripts/test-server-authz.ts scripts/test-write-gate.ts scripts/test-write-approvals.ts scripts/test-session-safety.ts scripts/test-print-content.ts scripts/test-print-upload.ts scripts/test-auth-recovery.ts",
+    "test:offline": "tsx --test scripts/test-repo-clean.ts scripts/test-server-authz.ts scripts/test-write-gate.ts scripts/test-write-approvals.ts scripts/test-session-safety.ts scripts/test-print-content.ts scripts/test-print-upload.ts scripts/test-auth-recovery.ts",
     "test:write-gate": "tsx --test scripts/test-write-gate.ts scripts/test-write-approvals.ts",
     "test:server-authz": "tsx --test scripts/test-server-authz.ts"
   },

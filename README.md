@@ -137,9 +137,9 @@ Check `references/troubleshooting.md` before reporting browser automation failur
 - **Approvals:** publishing, unpublishing, deleting, archiving and approving a print proof are refused until you approve exactly that action, book and set of values. An approval works once and expires. The check sits at the click itself, so no script or endpoint can skip it
 - **Dry runs cannot write:** they get a browser that blocks every write request
 - **Draft saves cannot publish:** if KDP offers only "Save and Publish", the tool stops
-- **Local server:** listens on this machine only and needs a token, which it creates for you (`~/.config/amazon-kdp-skill/api-token`, 0600). Network use needs an explicit opt-in and TLS
+- **Local server:** listens on this machine only and needs a token, which it creates for you (`~/.config/amazon-kdp-skill/api-token`, 0600). From another machine use an SSH tunnel
 
-Details, limits and network setup: [docs/SECURITY-HARDENING.md](docs/SECURITY-HARDENING.md). All write paths and their checks: [docs/WRITE-PATHS.md](docs/WRITE-PATHS.md). Security audit of the upstream code: [AUDIT.md](AUDIT.md).
+Details, limits and remote use: [docs/SECURITY-HARDENING.md](docs/SECURITY-HARDENING.md). All write paths and their checks: [docs/WRITE-PATHS.md](docs/WRITE-PATHS.md). Security audit of the upstream code: [AUDIT.md](AUDIT.md).
 
 ## Repo layout
 
