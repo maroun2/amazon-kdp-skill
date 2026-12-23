@@ -3,7 +3,7 @@ import { launchKdpBrowser, type LaunchOptions } from './browserLaunch.js'
 import { sessionExists, sessionFilePath, saveSession, withSessionOperation } from './session.js'
 import { KdpAuthError } from './kdpClient.js'
 import { settleAuth } from './authState.js'
-import { assertNoBlockedClicks, installWriteGate, type WriteAccess } from './writeGate.js'
+import { assertNoBlockedClicks, installWriteGate, type GateOptions, type WriteAccess } from './writeGate.js'
 
 /**
  * Every caller reads latest state under same lock and saves refreshes on success.
@@ -11,14 +11,15 @@ import { assertNoBlockedClicks, installWriteGate, type WriteAccess } from './wri
  * caller passes 'draft', so a new script cannot write by accident.
  */
 export async function withSavedBrowser<T>(fn: (context: BrowserContext) => Promise<T>,
-  launch: LaunchOptions = {}, options: BrowserContextOptions = {}, access: WriteAccess = 'read'): Promise<T> {
+  launch: LaunchOptions = {}, options: BrowserContextOptions = {}, access: WriteAccess = 'read',
+  gate: GateOptions = {}): Promise<T> {
   return withSessionOperation(async () => {
     if (!(await sessionExists())) throw new KdpAuthError()
     const browser = await launchKdpBrowser(launch)
     try {
       // Service workers would send requests that context.route() cannot see.
       const context = await browser.newContext({ ...options, storageState: sessionFilePath(), serviceWorkers: 'block' })
-      await installWriteGate(context, access)
+      await installWriteGate(context, access, gate)
       return await withRefreshedState(context, async (gated) => {
         const result = await fn(gated)
         assertNoBlockedClicks(gated)

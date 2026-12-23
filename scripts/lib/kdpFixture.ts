@@ -144,7 +144,13 @@ export const browser = (): Promise<Browser> => (shared ??= chromium.launch({
 export async function openFixture(
   access: 'read' | 'draft' | null,
   pages: Record<string, string | (() => string)>,
-  options: { onWrite?: (action: string, body: string) => void; previewerShows?: string } = {},
+  options: {
+    onWrite?: (action: string, body: string) => void
+    previewerShows?: string
+    /** Answers to non-GET requests by path; '{}' for the rest. */
+    posts?: Record<string, string>
+    gate?: Parameters<typeof installWriteGate>[2]
+  } = {},
 ): Promise<Fixture> {
   const context = await (await browser()).newContext()
   const sent: Sent[] = []
@@ -160,7 +166,7 @@ export async function openFixture(
     sent.push({ method: request.method(), path: target.pathname, body: request.postData() ?? '' })
     if (request.method() !== 'GET') {
       options.onWrite?.(target.pathname.replace('/fixture/', ''), request.postData() ?? '')
-      return route.fulfill({ body: '{}', contentType: 'application/json' })
+      return route.fulfill({ body: options.posts?.[target.pathname] ?? '{}', contentType: 'application/json' })
     }
     if (target.pathname === '/fixture/print-previewer') {
       return route.fulfill({
@@ -180,7 +186,7 @@ export async function openFixture(
       text: async () => body ?? '', json: async () => JSON.parse(body ?? '{}'),
     }
   }) as unknown as typeof context.request.fetch
-  if (access) await installWriteGate(context, access)
+  if (access) await installWriteGate(context, access, options.gate)
   // Production pauses give Amazon time to react; here they only cost time.
   context.on('page', (page) => {
     const wait = page.waitForTimeout.bind(page)

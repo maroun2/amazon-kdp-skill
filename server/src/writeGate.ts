@@ -117,8 +117,17 @@ function describeRequest(method: string, rawUrl: string): string {
   } catch { return `${method} (unparsable URL)` }
 }
 
+export type GateOptions = {
+  /** Further non-GET page requests that only read. Asked in read access only. */
+  readsOnly?: (method: string, url: string) => boolean
+}
+
 /** Install once per context, before its first page opens. */
-export async function installWriteGate(context: BrowserContext, access: WriteAccess = 'read'): Promise<void> {
+export async function installWriteGate(
+  context: BrowserContext,
+  access: WriteAccess = 'read',
+  options: GateOptions = {},
+): Promise<void> {
   if (gates.has(context)) throw new Error('Write gate is already installed on this browser context.')
   if (context.pages().length > 0) throw new Error('Write gate must be installed before a page opens.')
   const gate: Gate = { access, key: `__g${crypto.randomBytes(16).toString('hex')}`, blocked: [], approvedUntil: 0 }
@@ -147,7 +156,7 @@ export async function installWriteGate(context: BrowserContext, access: WriteAcc
   if (access === 'read') {
     await context.route('**/*', async (route) => {
       const { method, url } = { method: route.request().method(), url: route.request().url() }
-      if (isReadOnlyRequest(method, url)) return route.fallback()
+      if (isReadOnlyRequest(method, url) || options.readsOnly?.(method, url)) return route.fallback()
       gate.blocked.push({ kind: 'request', what: describeRequest(method, url) })
       return route.abort('blockedbyclient')
     })
@@ -310,6 +319,11 @@ export type IrreversibleClick = Button & {
   confirm?: Button
   /** Last look at the page. Throw to stop; the approval is not spent. */
   precheck?: () => Promise<void>
+  /**
+   * Click the middle of the control with the mouse instead of locator.click().
+   * For Amazon's shadow-DOM widgets, which fail Playwright's hit test.
+   */
+  byMouse?: boolean
 }
 
 /**
@@ -346,6 +360,59 @@ export async function confirmIrreversible(page: Page, grant: IrreversibleGrant):
   const control = await soleControl(page, click)
   await armedClick(page, control, click.label, page.url(), `Confirming ${grant.action} ${grant.titleId}`)
 }
+
+export type ApprovedRun = {
+  /** Press one approved control, once. */
+  click(write: string, click: IrreversibleClick): Promise<void>
+  /** Do one approved write that is not a click, such as an upload. */
+  act(write: string, fn: () => Promise<void>): Promise<void>
+}
+
+/** Uploads inside one run can take half an hour. */
+const RUN_LIMIT_MS = 60 * 60 * 1000
+
+/**
+ * One approval for a run that presses several buttons, for example four bids of
+ * one ad group. The writes are part of the approved values. The approval is spent
+ * before the first of them; after that each listed write works once, nothing else.
+ * `claim` runs between spending and the first click, for a never-again ledger.
+ */
+export async function approveRun(
+  page: Page,
+  intent: ApprovalIntent,
+  writes: readonly string[],
+  claim: (write: string) => Promise<void> = async () => {},
+): Promise<ApprovedRun> {
+  requireDraftAccess(page, `${intent.action} ${intent.titleId}`)
+  const approved = runIntent(intent, writes)
+  await peekApproval(approved)
+  const left = new Set(writes)
+  let spentAt = 0
+  const take = async (write: string): Promise<void> => {
+    requireDraftAccess(page, write)
+    if (!left.has(write)) throw new WriteBlockedError(`"${write}" is not part of the approval, or was done already. Nothing was clicked.`)
+    if (spentAt && Date.now() - spentAt > RUN_LIMIT_MS) throw new WriteBlockedError('The approved run took too long. Nothing more was clicked.')
+    if (!spentAt) { await consumeApproval(approved); spentAt = Date.now() }
+    left.delete(write)
+    await claim(write)
+  }
+  return {
+    click: async (write, click) => {
+      const control = await soleControl(page, click)
+      const url = page.url()
+      await click.precheck?.()
+      if (!click.byMouse) await (await clickTarget(page, control)).click({ trial: true, timeout: 15_000 })
+      await requireSameControl(page, control, click.label, url)
+      await take(write)
+      await armedClick(page, control, click.label, url, `${write} (${intent.titleId})`, click.byMouse)
+    },
+    act: async (write, fn) => { await take(write); await proveOutcome(`${write} (${intent.titleId})`, fn) },
+  }
+}
+
+/** What approveRun() looks up, so that a dry run can ask for the same approval. */
+export const runIntent = (intent: ApprovalIntent, writes: readonly string[]): ApprovalIntent =>
+  ({ ...intent, values: { ...intent.values, writes: [...writes] } })
 
 async function visibleCount(control: Locator): Promise<number> {
   let count = 0
@@ -402,7 +469,7 @@ async function requireSameControl(page: Page, control: Control, label: RegExp, u
   }
 }
 
-async function armedClick(page: Page, control: Control, label: RegExp, url: string, what: string): Promise<void> {
+async function armedClick(page: Page, control: Control, label: RegExp, url: string, what: string, byMouse = false): Promise<void> {
   const gate = gateOf(page)
   await requireSameControl(page, control, label, url)
   const target = await clickTarget(page, control)
@@ -411,7 +478,14 @@ async function armedClick(page: Page, control: Control, label: RegExp, url: stri
   await control.evaluate((el, k) => (window as unknown as GuardedWindow)[k].arm(el), gate.key)
   gate.approvedUntil = Date.now() + APPROVED_REQUESTS_MS
   try {
-    await target.click({ timeout: 15_000, noWaitAfter: true })
+    if (byMouse) {
+      await target.scrollIntoViewIfNeeded()
+      const box = await target.boundingBox()
+      if (!box) throw new Error('the button disappeared')
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+    } else {
+      await target.click({ timeout: 15_000, noWaitAfter: true })
+    }
   } catch (e) {
     if (!swallowed()) throw new OutcomeUnknownError(what, `the click failed: ${e instanceof Error ? e.message.split('\n')[0] : e}`)
   } finally {

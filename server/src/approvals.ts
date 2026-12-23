@@ -27,6 +27,14 @@ export const APPROVAL_ACTIONS = [
   'archive',
   'approve-proof',
   'assign-isbn',
+  // Spec-driven commands (scripts/ads, scripts/kindle, scripts/aplus)
+  'ads-draft',
+  'ads-launch',
+  'ads-bids',
+  'kindle-content',
+  'kindle-pricing',
+  'aplus-draft',
+  'aplus-submit',
 ] as const
 
 export type ApprovalAction = (typeof APPROVAL_ACTIONS)[number]

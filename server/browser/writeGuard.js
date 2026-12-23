@@ -73,7 +73,7 @@
       if (id(/createCampaign|save_as_draft/i)) return true
     }
     if (/aplus|a-plus/i.test(location.hostname + location.pathname)) {
-      if (text(/^(?:save|submit|apply|delete|upload|add|confirm)\b/i)) return true
+      if (text(/^(?:save|submit|apply|delete|upload|confirm)\b/i)) return true
     }
     return false
   }

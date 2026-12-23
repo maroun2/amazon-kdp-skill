@@ -157,12 +157,18 @@ export async function readPublishIntent(page: Page, titleId: string, format: Kdp
 }
 
 /** Names of the values that differ, e.g. "pricing.prices.USD". */
-function changedValues(a: unknown, b: unknown, name = ''): string[] {
+export function changedValues(a: unknown, b: unknown, name = ''): string[] {
   if (canonicalJson(a) === canonicalJson(b)) return []
   const plain = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
   if (!plain(a) || !plain(b)) return [name]
   return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => changedValues(a[k], b[k], name ? `${name}.${k}` : k))
 }
+
+/** Wait for the Bookshelf to show that KDP took a publish click. `before` is the status it had. */
+export const waitForPublished = (page: Page, titleId: string, format: KdpBookFormat, before: string) =>
+  waitForFormatStatus(page, titleId, format,
+    (now) => ['in review', 'publishing', 'live'].some((word) => now.status.includes(word) && !before.includes(word)),
+    `"In review" or "Publishing" (it was "${before}")`)
 
 /**
  * Publish a title. Reads the saved draft, asks for an approval of exactly that,
@@ -206,10 +212,8 @@ export async function publishOnPage(
     await page.waitForLoadState('networkidle', { timeout: 120_000 }).catch(() => {})
     await page.waitForTimeout(3000)
     const errors = await collectPageErrors(page).catch(() => [])
-    const { status } = await waitForFormatStatus(page, titleId, format,
-      (now) => ['in review', 'publishing', 'live'].some((word) => now.status.includes(word) && !before.includes(word)),
-      `"In review" or "Publishing" (it was "${before}")`,
-    ).catch((e: Error) => { throw new Error([e.message, ...errors].join('; ')) })
+    const { status } = await waitForPublished(page, titleId, format, before)
+      .catch((e: Error) => { throw new Error([e.message, ...errors].join('; ')) })
     return { status }
   })
 }
