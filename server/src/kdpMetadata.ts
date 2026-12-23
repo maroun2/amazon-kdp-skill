@@ -18,6 +18,7 @@ import {
   writeMetadataCache,
 } from './metadataStore.js'
 import { withSavedBrowser } from './savedBrowser.js'
+import type { WriteAccess } from './writeGate.js'
 
 const BOOKSHELF_URL = 'https://kdp.amazon.com/en_US/bookshelf'
 
@@ -100,6 +101,8 @@ export type KdpBrowserOptions = {
   /** Default true. Set false for content uploads (KDP often rejects headless file uploads). */
   headless?: boolean
   viewport?: { width: number; height: number }
+  /** Default 'read': nothing can be saved. Pass 'draft' for saves and uploads. */
+  access?: WriteAccess
 }
 
 export async function withKdpPage<T>(
@@ -121,7 +124,7 @@ export async function withKdpPages<T>(
     return await fn({ action, parse })
   }, { headless, args: headless ? [] : ['--start-maximized'] }, {
     viewport: options.viewport ?? { width: 1920, height: 1080 },
-  })
+  }, options.access ?? 'read')
 }
 
 async function scanCurrentBookshelfPage(page: Page): Promise<BookshelfPageScan> {

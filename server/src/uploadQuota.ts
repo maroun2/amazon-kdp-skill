@@ -3,6 +3,9 @@ import path from 'node:path'
 import type { Locator } from 'playwright'
 import { SESSION_DIR } from './config.js'
 import { atomicPrivateJson, withPrivateLock } from './privateState.js'
+import { requireDraftAccess } from './writeGate.js'
+import { setupTargetFromUrl } from './kdpWizard.js'
+import { identifyFile, recordUploadedFile } from './uploadLedger.js'
 
 export const UPLOAD_LIMIT = 20
 export const UPLOAD_WINDOW_MS = 60 * 60 * 1000
@@ -27,7 +30,12 @@ export async function reserveUpload(): Promise<void> {
     await atomicPrivateJson(file, reserveInWindow(times, Date.now()))
   })
 }
-export async function uploadFile(input: Locator, filePath: string): Promise<void> {
+/** Every upload goes through here: draft access, hourly quota, then a record of what was sent. */
+export async function uploadFile(input: Locator, filePath: string, kind: 'interior' | 'cover'): Promise<void> {
+  requireDraftAccess(input.page(), 'upload a file')
+  const target = setupTargetFromUrl(input.page().url())
+  const identity = await identifyFile(filePath)
   await reserveUpload()
   await input.setInputFiles(filePath)
+  if (target) await recordUploadedFile(target.titleId, target.format, kind, identity)
 }

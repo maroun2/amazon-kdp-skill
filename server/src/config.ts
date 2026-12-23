@@ -15,8 +15,15 @@ export const PORT = Number(process.env.KDP_SERVER_PORT || 3001)
  */
 export const BIND_HOST = process.env.KDP_BIND_HOST?.trim() || '127.0.0.1'
 
-/** Shared secret required on every request when set. Empty = no token check. */
+/**
+ * Token required on every request. Normally empty here: the server then creates
+ * one in API_TOKEN_FILE at startup, and local clients read that file. Setting
+ * KDP_API_TOKEN overrides it, and is mandatory for a network bind.
+ */
 export const API_TOKEN = (process.env.KDP_API_TOKEN || '').trim()
+
+/** Must be exactly "behind-tls" before the server binds a non-loopback address. */
+export const NETWORK_OPT_IN = (process.env.KDP_ALLOW_NETWORK || '').trim()
 
 /**
  * Extra Host header values accepted on a loopback bind (comma separated, with or
@@ -88,7 +95,9 @@ function resolveSessionDir(): string {
 
 export const SESSION_FILE = path.join(SESSION_DIR, 'amazon-kdp.json')
 
-/** One-shot approval tickets for irreversible KDP operations. */
+export const API_TOKEN_FILE = path.join(SESSION_DIR, 'api-token')
+
+/** Requests and one-time approvals for actions that change a live book. */
 export const APPROVALS_FILE =
   process.env.KDP_APPROVALS_FILE?.trim() || path.join(SESSION_DIR, 'approvals.json')
 

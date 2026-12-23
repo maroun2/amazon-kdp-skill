@@ -1,48 +1,72 @@
 #!/usr/bin/env node
 /**
- * Mint a one-shot approval ticket for an irreversible KDP operation.
+ * Approve one action that changes a live KDP book.
  *
- *   npm run approve -- delete B0XXXXXXX paperback
- *   npm run approve -- publish new paperback --ttl 30
+ *   npm run approve -- CODE [CODE ...] [--ttl MINUTES]   approve what was requested
+ *   npm run approve -- list                              open requests and approvals
+ *   npm run approve -- show CODE                         the exact values of one request
+ *   npm run approve -- revoke CODE                       withdraw a request or approval
  *
- * Prints a token. Send it back as "approval" in the request body. The ticket is
- * bound to this exact action, book and format, is consumed on first use, and
- * expires (default 10 minutes).
+ * A code comes from the refused command or from a dry run. It names the request
+ * and is not a secret. The approval covers exactly the values shown, works once
+ * and expires after 30 minutes unless --ttl says otherwise (120 at most).
  */
 import {
-  APPROVAL_ACTIONS,
+  type ApprovalRecord,
+  approveRequest,
   DEFAULT_TTL_MS,
-  isApprovalAction,
-  mintApproval,
+  listApprovals,
+  MAX_TTL_MS,
+  revokeRequest,
+  summarize,
 } from '../server/src/approvals.js'
-
-const [action, titleId, format] = process.argv.slice(2)
-const ttlIndex = process.argv.indexOf('--ttl')
-const ttlMinutes = ttlIndex >= 0 ? Number(process.argv[ttlIndex + 1]) : null
 
 function usage(message: string): never {
   console.error(message)
   console.error('')
-  console.error('usage: npm run approve -- <action> <titleId|new> <format> [--ttl MINUTES]')
-  console.error(`  action: ${APPROVAL_ACTIONS.join(' | ')}`)
-  console.error('  format: kindle | paperback | hardcover')
+  console.error('usage: npm run approve -- CODE [CODE ...] [--ttl MINUTES]')
+  console.error('       npm run approve -- list | show CODE | revoke CODE')
   process.exit(2)
 }
 
-if (!action || !titleId || !format) usage('Missing arguments.')
-if (!isApprovalAction(action)) usage(`Unknown action "${action}".`)
-if (!['kindle', 'paperback', 'hardcover'].includes(format)) {
-  usage(`Unknown format "${format}".`)
-}
-if (ttlIndex >= 0 && (!Number.isFinite(ttlMinutes) || (ttlMinutes ?? 0) <= 0)) {
-  usage('--ttl expects a positive number of minutes.')
+function stateOf(r: ApprovalRecord): string {
+  if (r.usedAt) return `used ${r.usedAt}`
+  if (new Date(r.expiresAt).getTime() <= Date.now()) return 'expired'
+  return r.approvedAt ? `APPROVED until ${r.expiresAt}` : 'waiting for approval'
 }
 
-const ttlMs = ttlMinutes ? ttlMinutes * 60_000 : DEFAULT_TTL_MS
-const { token, expiresAt } = await mintApproval({ action, titleId, format, ttlMs })
+const args = process.argv.slice(2)
+const ttlIndex = args.indexOf('--ttl')
+const ttlMs = ttlIndex >= 0 ? Number(args.splice(ttlIndex, 2)[1]) * 60_000 : DEFAULT_TTL_MS
+if (!(ttlMs > 0) || ttlMs > MAX_TTL_MS) usage(`--ttl expects 1 to ${MAX_TTL_MS / 60_000} minutes.`)
+const unknown = args.find((a) => a.startsWith('--'))
+if (unknown) usage(`Unknown option ${unknown}.`)
+if (args.length === 0) usage('Missing code.')
 
-console.log(`Approved: ${action} ${titleId} ${format}`)
-console.log(`Expires:  ${expiresAt} (${Math.round(ttlMs / 60_000)} min)`)
-console.log(`Single use: the ticket is consumed by the first matching request.`)
-console.log('')
-console.log(`approval: ${token}`)
+try {
+  if (args[0] === 'list') {
+    const records = await listApprovals()
+    if (records.length === 0) console.log('No requests.')
+    for (const r of records) console.log(`${r.code}  ${r.action} ${r.titleId} (${r.format})  ${stateOf(r)}`)
+  } else if (args[0] === 'show') {
+    const record = (await listApprovals()).find((r) => r.code === (args[1] ?? '').toUpperCase())
+    if (!record) usage(`No request with code ${args[1] ?? ''}.`)
+    console.log(`${record.code}: ${stateOf(record)}\n${summarize(record)}`)
+  } else if (args[0] === 'revoke') {
+    if (!args[1]) usage('Missing code.')
+    const record = await revokeRequest(args[1])
+    console.log(`Revoked ${record.code}: ${record.action} ${record.titleId} (${record.format})`)
+  } else {
+    if (args.some((a) => !/^[A-Z0-9]{6}$/i.test(a))) {
+      usage('A code has 6 letters and digits. Run the command you want approved first; it prints the code.')
+    }
+    for (const code of args) {
+      const record = await approveRequest(code, ttlMs)
+      console.log(`Approved ${record.code} once, until ${record.expiresAt}:`)
+      console.log(summarize(record))
+    }
+  }
+} catch (e) {
+  console.error(e instanceof Error ? e.message : e)
+  process.exit(1)
+}

@@ -37,7 +37,12 @@ async function main() {
   const titleIdArg = argValue(args, '--titleId')
   const pricingOnly = args.includes('--pricing-only')
   if (!titleMatch) {
-    console.error('Usage: upload-one-staging-book --title "Book Title" [--titleId ID]')
+    console.error('Usage: upload-one-staging-book --title "Book Title" [--titleId ID] --live')
+    process.exit(1)
+  }
+
+  if (!process.argv.includes('--live')) {
+    console.error('This script creates and saves a draft on KDP. Add --live to run it.')
     process.exit(1)
   }
 
@@ -179,7 +184,7 @@ async function main() {
 
       return { titleId, details, content, pricing: spec.pricing?.listPriceUsd }
     },
-    { headless: false },
+    { headless: false, access: 'draft' },
   )
 
   console.log(JSON.stringify(result, null, 2))

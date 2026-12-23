@@ -1,86 +1,41 @@
 #!/usr/bin/env node
 /**
  * Run the full KDP publish wizard from a JSON spec file.
- * Always dry-run by default — pass --live to save (never auto-publishes unless publish:true in JSON).
+ *
+ *   npm run publish:book -- spec.json          dry run: nothing is saved
+ *   npm run publish:book -- spec.json --live   save the draft
+ *
+ * With "publish": true in the spec, the dry run ends with a request code and
+ * --live publishes only after "npm run approve -- CODE". See SECURITY-HARDENING.md.
  */
 import fs from 'node:fs/promises'
-import http from 'node:http'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { AUTH_HEADERS } from './lib/apiAuth.mjs'
+import { api, PUBLISH_TIMEOUT_MS } from './lib/apiClient.mjs'
 
-const API_BASE = (process.env.KDP_API_URL || 'http://localhost:3001').replace(/\/$/, '')
-const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
-const PUBLISH_TIMEOUT_MS = 1_200_000
-
-function postJson(url, body) {
-  return new Promise((resolve, reject) => {
-    const target = new URL(url)
-    const payload = JSON.stringify(body)
-    const req = http.request(
-      {
-        hostname: target.hostname,
-        port: target.port || 80,
-        path: target.pathname,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...AUTH_HEADERS,
-          'Content-Length': Buffer.byteLength(payload),
-        },
-        timeout: PUBLISH_TIMEOUT_MS,
-      },
-      (res) => {
-        let data = ''
-        res.on('data', (chunk) => {
-          data += chunk
-        })
-        res.on('end', () => {
-          resolve({
-            ok: (res.statusCode ?? 500) >= 200 && (res.statusCode ?? 500) < 300,
-            status: res.statusCode ?? 500,
-            json: async () => JSON.parse(data || '{}'),
-          })
-        })
-      },
-    )
-    req.on('error', reject)
-    req.on('timeout', () => {
-      req.destroy()
-      reject(new Error('Publish request timed out after 20 minutes.'))
-    })
-    req.write(payload)
-    req.end()
-  })
-}
+const USAGE = 'Usage: npm run publish:book -- spec.json [--live]'
 
 async function main() {
   const args = process.argv.slice(2)
-  const live = args.includes('--live')
-  const approvalFlag = args.indexOf('--approval')
-  const fileArg = args.find((a, i) => !a.startsWith('--') && i !== approvalFlag + 1)
-  if (!fileArg) {
-    console.error('Usage: publish-book [--live] [--approval TOKEN] spec.json')
-    console.error('Live publish:true needs a ticket: npm run approve -- publish TITLE_ID FORMAT')
-    console.error('Example: npm run publish:book -- examples/publish-book.example.json')
-    process.exit(1)
+  const unknown = args.find((a) => a.startsWith('--') && a !== '--live')
+  const files = args.filter((a) => !a.startsWith('--'))
+  if (unknown || files.length !== 1) {
+    if (unknown) console.error(`Unknown option ${unknown}.`)
+    console.error(USAGE)
+    process.exit(2)
   }
-
-  const specPath = path.resolve(fileArg)
-  const raw = JSON.parse(await fs.readFile(specPath, 'utf8'))
-  const approvalIndex = args.indexOf('--approval')
-  const approval = approvalIndex >= 0 ? args[approvalIndex + 1] : raw.approval
-  const body = { ...raw, dryRun: !live, ...(approval ? { approval } : {}) }
-
-  if (body.publish && !live) {
-    console.error('Refusing publish:true without --live flag.')
-    process.exit(1)
-  }
-
-  const res = await postJson(`${API_BASE}/api/kdp/publish`, body)
-  const data = await res.json()
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+  const spec = JSON.parse(await fs.readFile(path.resolve(files[0]), 'utf8'))
+  const data = await api('/api/kdp/publish', {
+    method: 'POST',
+    body: { ...spec, dryRun: !args.includes('--live') },
+    timeoutMs: PUBLISH_TIMEOUT_MS,
+  })
   console.log(JSON.stringify(data, null, 2))
+  if (data.errors?.length) process.exitCode = 1
+  for (const approval of data.approvals ?? []) {
+    console.error(approval.approved
+      ? `\nAlready approved (${approval.code}):\n${approval.summary}`
+      : `\nTo allow exactly this, once: npm run approve -- ${approval.code}\n${approval.summary}`)
+  }
 }
 
 main().catch((e) => {

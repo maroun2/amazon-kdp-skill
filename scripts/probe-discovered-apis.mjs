@@ -49,14 +49,6 @@ async function main() {
     for (const url of ENDPOINTS) {
       out[url] = await probe(page, url)
       await new Promise((r) => setTimeout(r, 4000))
-      // POST variant for table/titles
-      if (url.includes('table/titles')) {
-        out[`POST ${url}`] = await probe(page, url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          data: '{}',
-        })
-      }
     }
 
     console.log(JSON.stringify(out, null, 2))

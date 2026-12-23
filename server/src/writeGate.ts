@@ -1,0 +1,338 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { BrowserContext, Locator, Page, Request } from 'playwright'
+import { type ApprovalIntent, consumeApproval, peekApproval } from './approvals.js'
+
+/**
+ * The write gate: the one place that decides whether this process may change a
+ * KDP or Ads account.
+ *
+ * Every browser context that carries the saved Amazon session is created by
+ * withSavedBrowser(), which installs this gate before any page opens. Access is
+ * 'read' unless the caller asks for more, so forgetting to ask fails closed.
+ *
+ *   read   (dry runs, status, sync) No non-GET request leaves the browser or the
+ *          Playwright request API, and save buttons cannot be clicked.
+ *   draft  Draft saves and uploads work. Controls that change a live book are
+ *          swallowed inside the page, whoever clicks them: this code, a script,
+ *          a recovery step or page.evaluate(el.click()).
+ *
+ * Neither mode can press an irreversible control. That takes pressIrreversible(),
+ * which spends an approval for exactly this action, book, format and values
+ * immediately before the click, and then lets one click through on one control.
+ *
+ * What it does not stop: code in draft mode that builds the raw HTTP request
+ * itself from inside a page (fetch, form.submit()). Nothing in this repo does.
+ */
+
+export type WriteAccess = 'read' | 'draft'
+
+export class WriteBlockedError extends Error {
+  readonly code = 'write_blocked'
+  constructor(message: string) { super(message); this.name = 'WriteBlockedError' }
+}
+
+/** The page offers only a control that would change the live book. */
+export class DraftSaveUnavailableError extends Error {
+  readonly code = 'draft_save_unavailable'
+  constructor(readonly offered: string[]) {
+    super(
+      `No draft save button on this page. It only offers: ${offered.map((l) => `"${l}"`).join(', ')}, ` +
+        'which would change the live book. Nothing was clicked and nothing was saved.',
+    )
+    this.name = 'DraftSaveUnavailableError'
+  }
+}
+
+/** Errors that must stop a flow. Retrying or "recovering" from them is never right. */
+export function isGateError(e: unknown): boolean {
+  const code = e && typeof e === 'object' && 'code' in e ? String(e.code) : ''
+  return ['approval_required', 'write_blocked', 'draft_save_unavailable'].includes(code)
+}
+
+type Blocked = { kind: 'click' | 'request'; what: string }
+type Gate = { access: WriteAccess; key: string; blocked: Blocked[] }
+
+const gates = new WeakMap<BrowserContext, Gate>()
+const GUARD_FN = fs.readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '../browser/writeGuard.js'),
+  'utf8',
+)
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+const AMAZON_HOST = /(^|\.)amazon\.[a-z.]{2,6}$/i
+
+/** Non-GET requests a read may still send: signing in, and Amazon's bot check. */
+function isReadOnlyRequest(method: string, rawUrl: string): boolean {
+  if (SAFE_METHODS.has(method.toUpperCase())) return true
+  let url: URL
+  try { url = new URL(rawUrl) } catch { return false }
+  if (url.protocol !== 'https:') return false
+  if (AMAZON_HOST.test(url.hostname) && url.pathname.startsWith('/ap/')) return true
+  return url.hostname.endsWith('.awswaf.com')
+}
+
+/** Host and path only: a query string can carry tokens. */
+function describeRequest(method: string, rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl)
+    return `${method} ${url.host}${url.pathname}`
+  } catch { return `${method} (unparsable URL)` }
+}
+
+/** Install once per context, before its first page opens. */
+export async function installWriteGate(context: BrowserContext, access: WriteAccess = 'read'): Promise<void> {
+  if (gates.has(context)) throw new Error('Write gate is already installed on this browser context.')
+  if (context.pages().length > 0) throw new Error('Write gate must be installed before a page opens.')
+  const gate: Gate = { access, key: `__g${crypto.randomBytes(16).toString('hex')}`, blocked: [] }
+  const report = `__r${crypto.randomBytes(16).toString('hex')}`
+
+  await context.exposeBinding(report, (_source, hit: { event: string; label: string; url: string }) => {
+    gate.blocked.push({ kind: 'click', what: `"${hit.label}" on ${hit.url}` })
+  })
+  await context.addInitScript(`(${GUARD_FN})(${JSON.stringify({ key: gate.key, report, access })})`)
+
+  // page.request and context.request are the same object; post()/put() call its fetch().
+  // They carry the session cookies and are not covered by context.route().
+  const request = context.request
+  const originalFetch = request.fetch.bind(request)
+  request.fetch = (async (target: string | Request, options: { method?: string } = {}) => {
+    const url = typeof target === 'string' ? target : target.url()
+    const method = options.method ?? (typeof target === 'string' ? 'GET' : target.method())
+    if (!isReadOnlyRequest(method, url)) {
+      const what = describeRequest(method, url)
+      gate.blocked.push({ kind: 'request', what })
+      throw new WriteBlockedError(`Refused ${what}: direct API writes bypass the page checks.`)
+    }
+    return originalFetch(target, options)
+  }) as typeof request.fetch
+
+  if (access === 'read') {
+    await context.route('**/*', async (route) => {
+      const { method, url } = { method: route.request().method(), url: route.request().url() }
+      if (isReadOnlyRequest(method, url)) return route.fallback()
+      gate.blocked.push({ kind: 'request', what: describeRequest(method, url) })
+      return route.abort('blockedbyclient')
+    })
+    // Never connected to the server, so nothing can be sent over one.
+    await context.routeWebSocket(/.*/, () => {})
+  }
+  gates.set(context, gate)
+}
+
+function gateOf(page: Page): Gate {
+  const gate = gates.get(page.context())
+  if (!gate) {
+    throw new WriteBlockedError(
+      'This browser context has no write gate, so nothing may be written through it. Open it with withSavedBrowser().',
+    )
+  }
+  return gate
+}
+
+/** Call before any step that saves, uploads or creates. */
+export function requireDraftAccess(page: Page, what: string): void {
+  if (gateOf(page).access === 'read') {
+    throw new WriteBlockedError(`Refused to ${what}: this is a dry run or a read. Nothing was changed.`)
+  }
+}
+
+export function blockedWrites(context: BrowserContext): readonly Blocked[] {
+  return gates.get(context)?.blocked ?? []
+}
+
+/**
+ * A swallowed click looks like success to the code that made it, so surface it.
+ * Blocked background requests during a read are expected (page telemetry).
+ */
+export function assertNoBlockedClicks(context: BrowserContext): void {
+  const clicks = blockedWrites(context).filter((b) => b.kind === 'click').map((b) => b.what)
+  if (clicks.length > 0) {
+    throw new WriteBlockedError(
+      `Blocked a click that would change the book: ${[...new Set(clicks)].join('; ')}. It did not reach Amazon.`,
+    )
+  }
+}
+
+export type ControlInfo = {
+  texts: string[]
+  ids: string[]
+  irreversible: boolean
+  visible: boolean
+  enabled: boolean
+}
+
+type InPageGuard = {
+  attach(): void
+  describe(el: Element): ControlInfo
+  sameControl(a: Element, b: Element): boolean
+  arm(el: Element): void
+  disarm(): void
+  click(el: Element): void
+  irreversibleLabels(): string[]
+}
+type GuardedWindow = Record<string, InPageGuard>
+
+const describe = (locator: Locator, key: string): Promise<ControlInfo> =>
+  locator.evaluate((el, k) => (window as unknown as GuardedWindow)[k].describe(el), key)
+
+/** Buttons a draft save may use on a page. "Save and Continue" leads on to publishing from pricing. */
+function draftLabelsFor(page: Page, labels: readonly string[]): string[] {
+  const onPricing = /\/pricing(?:[/?#]|$)/i.test(page.url())
+  return labels.filter((l) => !(onPricing && /continue/i.test(l)))
+}
+
+/**
+ * Click a control that is allowed to run without an approval. The control's real
+ * label is read first: KDP reuses ids, so an id does not say what a button does.
+ * Returns the label, or null when no wanted control is on the page.
+ */
+export async function clickDraftControl(
+  page: Page,
+  wanted: { ids: readonly string[]; labels: readonly string[]; isSave: boolean },
+): Promise<string | null> {
+  const gate = gateOf(page)
+  requireDraftAccess(page, `click ${wanted.labels.map((l) => `"${l}"`).join(' / ')}`)
+  const labels = draftLabelsFor(page, wanted.labels).map((l) => l.toLowerCase())
+  await page.evaluate((k) => (window as unknown as GuardedWindow)[k].attach(), gate.key)
+
+  // A save must carry one of the wanted labels. Other steps may be found by id
+  // alone, since the irreversible check below reads the real label anyway.
+  const candidates: Array<{ locator: Locator; byId: boolean }> = []
+  for (const id of wanted.ids) candidates.push({ locator: page.locator(`[id="${id}"]`), byId: true })
+  for (const label of draftLabelsFor(page, wanted.labels)) {
+    const exact = new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i')
+    candidates.push({ locator: page.getByRole('button', { name: exact }), byId: false })
+    candidates.push({ locator: page.locator('a.a-button-text, span.a-button-text').filter({ hasText: exact }), byId: false })
+  }
+
+  for (const candidate of candidates) {
+    for (const control of await candidate.locator.all()) {
+      const info = await describe(control, gate.key).catch(() => null)
+      if (!info || !info.visible || !info.enabled || info.irreversible) continue
+      const label = info.texts.find((t) => labels.includes(t.toLowerCase())) ??
+        (candidate.byId && !wanted.isSave ? info.texts[0] ?? info.ids[0] : undefined)
+      if (!label) continue
+      const before = gate.blocked.length
+      await control.evaluate((el, k) => (window as unknown as GuardedWindow)[k].click(el), gate.key)
+      await flush(page)
+      if (gate.blocked.slice(before).some((b) => b.kind === 'click')) assertNoBlockedClicks(page.context())
+      return label
+    }
+  }
+
+  if (wanted.isSave) {
+    const offered = await page.evaluate((k) => (window as unknown as GuardedWindow)[k].irreversibleLabels(), gate.key)
+    if (offered.length > 0) throw new DraftSaveUnavailableError(offered)
+  }
+  return null
+}
+
+/** One round trip, so reports of blocked clicks have arrived. Fails when the click navigated: fine. */
+async function flush(page: Page): Promise<void> {
+  await page.evaluate(() => 0).catch(() => {})
+}
+
+/** Proof that an approval was spent for this flow. Only this module can make a valid one. */
+export type IrreversibleGrant = { readonly titleId: string }
+const grants = new WeakMap<IrreversibleGrant, { page: Page; expires: number }>()
+
+function makeGrant(page: Page, titleId: string): IrreversibleGrant {
+  const grant: IrreversibleGrant = Object.freeze({ titleId })
+  grants.set(grant, { page, expires: Date.now() + 2 * 60 * 1000 })
+  return grant
+}
+
+function spendGrant(grant: IrreversibleGrant, page: Page): void {
+  const record = grants.get(grant)
+  if (!record || record.page !== page || Date.now() > record.expires) {
+    throw new WriteBlockedError('The confirmation step has no valid approval behind it. Nothing was clicked.')
+  }
+  grants.delete(grant)
+}
+
+export type IrreversibleClick = {
+  /** Must resolve to exactly one visible control. */
+  control: Locator
+  /** The control's own label must match, whatever the locator found. */
+  label: RegExp
+  /** Last look at the page. Throw to stop; the approval is not spent. */
+  precheck?: () => Promise<void>
+}
+
+/**
+ * Press a control that changes a live book. The approval is spent here, directly
+ * before the click, so no route, script or later caller can get past it.
+ * The click is never retried: after it, the outcome has to be read, not repeated.
+ */
+export async function pressIrreversible(
+  page: Page,
+  intent: ApprovalIntent,
+  click: IrreversibleClick,
+): Promise<IrreversibleGrant> {
+  requireDraftAccess(page, `${intent.action} ${intent.titleId} (${intent.format})`)
+  await peekApproval(intent)
+  const control = await soleControl(page, click)
+  await click.precheck?.()
+  await control.click({ trial: true, timeout: 15_000 })
+  await consumeApproval(intent)
+  await armedClick(page, control)
+  return makeGrant(page, intent.titleId)
+}
+
+/** The "Are you sure?" button that follows pressIrreversible(). One per approval. */
+export async function confirmIrreversible(
+  page: Page,
+  grant: IrreversibleGrant,
+  click: Omit<IrreversibleClick, 'precheck'>,
+): Promise<void> {
+  requireDraftAccess(page, 'confirm')
+  const control = await soleControl(page, click)
+  spendGrant(grant, page)
+  await armedClick(page, control)
+}
+
+async function soleControl(page: Page, click: Pick<IrreversibleClick, 'control' | 'label'>): Promise<Locator> {
+  const { key } = gateOf(page)
+  await page.evaluate((k) => (window as unknown as GuardedWindow)[k].attach(), key)
+  const found: Array<{ locator: Locator; info: ControlInfo }> = []
+  for (const locator of await click.control.all()) {
+    const info = await describe(locator, key)
+    if (!info.visible) continue
+    let duplicate = false
+    for (const seen of found) {
+      const other = await seen.locator.elementHandle()
+      duplicate ||= await locator.evaluate(
+        (el, [b, k]) => (window as unknown as GuardedWindow)[k as string].sameControl(el, b as Element),
+        [other, key] as const,
+      )
+    }
+    if (!duplicate) found.push({ locator, info })
+  }
+  if (found.length !== 1) {
+    throw new WriteBlockedError(
+      `Expected exactly one visible button matching ${click.label}, found ${found.length}. Nothing was clicked.`,
+    )
+  }
+  const { locator, info } = found[0]
+  if (!info.texts.some((t) => click.label.test(t))) {
+    throw new WriteBlockedError(`Button reads "${info.texts[0] ?? ''}", expected ${click.label}. Nothing was clicked.`)
+  }
+  if (!info.enabled) throw new WriteBlockedError(`Button "${info.texts[0]}" is disabled. Nothing was clicked.`)
+  return locator
+}
+
+async function armedClick(page: Page, control: Locator): Promise<void> {
+  const gate = gateOf(page)
+  const before = gate.blocked.length
+  await control.evaluate((el, k) => (window as unknown as GuardedWindow)[k].arm(el), gate.key)
+  try {
+    await control.click({ timeout: 15_000, noWaitAfter: true })
+  } finally {
+    // The document is gone if the click navigated; a new one starts disarmed.
+    await page.evaluate((k) => (window as unknown as GuardedWindow)[k]?.disarm(), gate.key).catch(() => {})
+  }
+  if (gate.blocked.slice(before).some((b) => b.kind === 'click')) assertNoBlockedClicks(page.context())
+}

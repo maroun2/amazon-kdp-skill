@@ -7,6 +7,7 @@ import { analyzeBookMetadata } from './kdpAnalyze.js'
 import { type KdpCategorySpec } from './kdpCategories.js'
 import { uploadBookContent, uploadBookContentBatch } from './kdpContentUpdate.js'
 import {
+  checkPublishRequest,
   createTitle,
   publishBook,
   type PublishBookRequest,
@@ -50,11 +51,9 @@ import {
 } from './metadataStore.js'
 import { readSessionMeta, removeSession, withSessionOperation } from './session.js'
 import { installGuards } from './httpAuth.js'
-import {
-  ApprovalRequiredError,
-  consumeApproval,
-  type ApprovalAction,
-} from './approvals.js'
+import { ApprovalRequiredError } from './approvals.js'
+import type { KdpPrintContentSettings } from './kdpContentUpdate.js'
+import { DraftSaveUnavailableError, WriteBlockedError } from './writeGate.js'
 import { readRecoveryLearnings } from './kdpRecoveryStore.js'
 
 export const app = express()
@@ -366,7 +365,7 @@ app.post('/api/kdp/titles/create', async (req, res) => {
       res.status(400).json({ error: 'format is required (kindle|paperback|hardcover).', code: 'validation' })
       return
     }
-    res.json(await createTitle(format))
+    res.json(await createTitle(format, { dryRun: req.body?.dryRun !== false }))
   } catch (e) {
     handleKdpError(res, e, 'Create title failed.')
   }
@@ -383,6 +382,7 @@ app.post('/api/kdp/categories/update', async (req, res) => {
       await updateCategories(parsed.titleId, parsed.format, parsed.categories, {
         isAdultContent: parsed.isAdultContent,
         language: parsed.language,
+        dryRun: parsed.dryRun,
       }),
     )
   } catch (e) {
@@ -399,11 +399,6 @@ app.post('/api/kdp/publish', async (req, res) => {
       res.status(400).json({ error: parsed.error, code: 'validation' })
       return
     }
-    // A dry run changes nothing, so it needs no ticket. Going live does.
-    if (parsed.publish && !parsed.dryRun) {
-      // create=true has no titleId yet; scope the ticket to the literal "new".
-      await requireApproval(req, 'publish', parsed.titleId || 'new', parsed.format)
-    }
     res.json(await publishBook(parsed))
   } catch (e) {
     handleKdpError(res, e, 'Publish flow failed.')
@@ -418,7 +413,6 @@ app.post('/api/kdp/titles/unpublish', async (req, res) => {
       res.status(400).json({ error: 'titleId and format are required.', code: 'validation' })
       return
     }
-    await requireApproval(req, 'unpublish', titleId, fmt)
     res.json(await unpublishTitle(titleId, fmt))
   } catch (e) {
     handleKdpError(res, e, 'Unpublish failed.')
@@ -433,7 +427,6 @@ app.post('/api/kdp/titles/delete', async (req, res) => {
       res.status(400).json({ error: 'titleId and format are required.', code: 'validation' })
       return
     }
-    await requireApproval(req, 'delete', titleId, fmt)
     res.json(await deleteTitle(titleId, fmt))
   } catch (e) {
     handleKdpError(res, e, 'Delete failed.')
@@ -448,7 +441,6 @@ app.post('/api/kdp/titles/archive', async (req, res) => {
       res.status(400).json({ error: 'titleId and format are required.', code: 'validation' })
       return
     }
-    await requireApproval(req, 'archive', titleId, fmt)
     res.json(await archiveTitle(titleId, fmt))
   } catch (e) {
     handleKdpError(res, e, 'Archive failed.')
@@ -625,6 +617,7 @@ function parseCategoriesBody(body: unknown):
       categories: KdpCategorySpec[]
       isAdultContent?: boolean
       language?: string
+      dryRun: boolean
     }
   | { error: string } {
   const raw = body as Record<string, unknown>
@@ -649,6 +642,7 @@ function parseCategoriesBody(body: unknown):
     isAdultContent:
       typeof raw.isAdultContent === 'boolean' ? raw.isAdultContent : undefined,
     language: typeof raw.language === 'string' ? raw.language : undefined,
+    dryRun: raw.dryRun !== false,
   }
 }
 
@@ -687,6 +681,11 @@ export function parsePublishBody(body: unknown): PublishBookRequest | { error: s
     request.content = {}
     if (typeof c.interiorPath === 'string') request.content.interiorPath = c.interiorPath
     if (typeof c.coverPath === 'string') request.content.coverPath = c.coverPath
+    if (c.printSettings !== undefined) {
+      const settings = parsePrintSettings(c.printSettings)
+      if (!settings) return { error: 'content.printSettings has an unknown name or a wrong type.' }
+      request.content.printSettings = settings
+    }
   }
 
   if (raw.pricing && typeof raw.pricing === 'object') {
@@ -694,25 +693,36 @@ export function parsePublishBody(body: unknown): PublishBookRequest | { error: s
     if (pricing) request.pricing = pricing
   }
 
-  if (!request.create && !request.titleId) {
-    return { error: 'Provide titleId or set create=true.' }
+  try {
+    return checkPublishRequest(request)
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : 'Invalid publish request.' }
   }
-
-  return request
 }
 
-/**
- * Consume a one-shot approval ticket for an irreversible operation, or throw.
- * Enforced here, in code, on the request path — not asked for in a prompt.
- */
-async function requireApproval(
-  req: express.Request,
-  action: ApprovalAction,
-  titleId: string,
-  format: string,
-): Promise<void> {
-  const approval = (req.body as { approval?: unknown } | undefined)?.approval
-  await consumeApproval({ action, titleId, format, token: approval })
+const PRINT_SETTING_TYPES: Record<keyof KdpPrintContentSettings, 'number' | 'string' | 'boolean'> = {
+  trimWidthIn: 'number',
+  trimHeightIn: 'number',
+  inkAndPaper: 'string',
+  interiorHasBleed: 'boolean',
+  coverFinish: 'string',
+  hasPublisherBarcode: 'boolean',
+  aiTextAmount: 'string',
+  aiTextTool: 'string',
+  aiImagesAmount: 'string',
+  aiImagesTool: 'string',
+  aiTranslationsAmount: 'string',
+  containsAiContent: 'boolean',
+  assignFreeIsbn: 'boolean',
+}
+
+/** Null on any unknown or mistyped setting: dropping one would save the wrong book format. */
+function parsePrintSettings(raw: unknown): KdpPrintContentSettings | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  for (const [name, value] of Object.entries(raw)) {
+    if (typeof value !== PRINT_SETTING_TYPES[name as keyof KdpPrintContentSettings]) return null
+  }
+  return raw as KdpPrintContentSettings
 }
 
 function handleKdpError(res: express.Response, e: unknown, fallback: string): void {
@@ -720,11 +730,17 @@ function handleKdpError(res: express.Response, e: unknown, fallback: string): vo
     res.status(403).json({
       error: e.message,
       code: e.code,
-      action: e.action,
-      titleId: e.titleId,
-      format: e.format,
-      remedy: `npm run approve -- ${e.action} ${e.titleId} ${e.format}`,
+      action: e.intent.action,
+      titleId: e.intent.titleId,
+      format: e.intent.format,
+      approvalCode: e.approvalCode,
+      summary: e.summary,
+      remedy: e.remedy,
     })
+    return
+  }
+  if (e instanceof WriteBlockedError || e instanceof DraftSaveUnavailableError) {
+    res.status(409).json({ error: e.message, code: e.code })
     return
   }
   if (e instanceof EgressError || e instanceof OperationBusyError || e instanceof UploadLimitError || e instanceof KdpChallengeError) {
@@ -736,7 +752,7 @@ function handleKdpError(res: express.Response, e: unknown, fallback: string): vo
     return
   }
   if (e instanceof KdpClientError) {
-    res.status(502).json({ error: e.message, code: 'kdp' })
+    res.status(502).json({ error: e.message, code: 'code' in e ? e.code : 'kdp' })
     return
   }
   res.status(500).json({

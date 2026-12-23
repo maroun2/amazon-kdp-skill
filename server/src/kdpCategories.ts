@@ -4,7 +4,8 @@ import { setupPageUrl } from './kdpMetadata.js'
 import { kdpGoto } from './kdpHttp.js'
 import type { KdpBookFormat } from './metadataStore.js'
 import { bypassServerBusy, collectPageErrors } from './kdpWizard.js'
-import { clickKdpActionButton } from './kdpUiHelpers.js'
+import { saveDraft } from './kdpUiHelpers.js'
+import { isGateError, requireDraftAccess } from './writeGate.js'
 import { ensureLanguageSelected } from './kdpMetadataUpdate.js'
 
 /** Category path segments, e.g. ["Children's Books", "Humor"] or browse node IDs. */
@@ -25,6 +26,8 @@ export type KdpCategoryUpdateOptions = {
   isAdultContent?: boolean
   language?: string
   persist?: boolean
+  /** Look the categories up in the picker without pressing "Save categories". */
+  dryRun?: boolean
 }
 
 function browseNodeFieldName(format: KdpBookFormat, index: number): string {
@@ -229,7 +232,9 @@ export async function updateCategoriesOnPage(
   categories: KdpCategorySpec[],
   options: KdpCategoryUpdateOptions = {},
 ): Promise<KdpCategoryUpdateResult> {
-  const persist = options.persist ?? false
+  const dryRun = options.dryRun ?? false
+  const persist = !dryRun && (options.persist ?? false)
+  if (!dryRun) requireDraftAccess(page, 'change categories')
   const detailsUrl = setupPageUrl(format, titleId, 'details')
   if (!page.url().includes(`/title-setup/${format}/`)) {
     await kdpGoto(page, detailsUrl, { waitUntil: 'networkidle', timeout: 120_000 })
@@ -262,8 +267,10 @@ export async function updateCategoriesOnPage(
       await openCategoryModal(page)
       const nodeId = await selectCategoryPathInModal(page, cat.path)
       if (nodeId) browseIds.push(nodeId)
-      await saveCategoryModal(page)
+      if (dryRun) await dismissOpenPopovers(page)
+      else await saveCategoryModal(page)
     } catch (e) {
+      if (isGateError(e)) throw e
       const msg = e instanceof Error ? e.message : String(e)
       errors.push(msg)
       await dismissOpenPopovers(page)
@@ -283,13 +290,11 @@ export async function updateCategoriesOnPage(
       }
       const { ensureReleaseDateScheduled } = await import('./kdpCreateTitle.js')
       await ensureReleaseDateScheduled(page)
-      await clickKdpActionButton(page, {
-        buttonIds: ['save-announce', 'save-and-continue-announce'],
-        labels: ['Save as Draft', 'Save and Continue', 'Save'],
-      })
+      await saveDraft(page)
       await page.waitForTimeout(2000)
       saved = true
     } catch (e) {
+      if (isGateError(e)) throw e
       const msg = e instanceof Error ? e.message : 'Could not save categories on details page.'
       errors.push(msg)
     }

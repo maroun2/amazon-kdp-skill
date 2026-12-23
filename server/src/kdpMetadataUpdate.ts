@@ -6,7 +6,7 @@ import { KdpAuthError, KdpClientError } from './kdpClient.js'
 import { fetchBookMetadata, setupPageUrl, withKdpPage } from './kdpMetadata.js'
 import { kdpGoto } from './kdpHttp.js'
 import { kdpThrottle } from './kdpRateLimit.js'
-import { clickKdpActionButton } from './kdpUiHelpers.js'
+import { saveDraft } from './kdpUiHelpers.js'
 import { ensureReleaseDateScheduled } from './kdpCreateTitle.js'
 import type { KdpCategorySpec } from './kdpCategories.js'
 import { gatherBlockers, runWithRecovery, type RecoveryAttempt } from './kdpRecovery.js'
@@ -43,6 +43,7 @@ export type KdpMetadataChanges = {
 }
 
 export type KdpMetadataUpdateOptions = {
+  /** Default true: nothing is saved unless the caller passes false. */
   dryRun?: boolean
 }
 
@@ -364,13 +365,6 @@ async function finalizeMetadataSave(
   }
 }
 
-async function clickSaveOnDetailsPage(page: Page): Promise<void> {
-  await clickKdpActionButton(page, {
-    buttonIds: ['save-announce', 'unsaved-changes-save-announce', 'save-and-continue-announce'],
-    labels: ['Save as Draft', 'Save Changes', 'Save', 'Save and Continue'],
-  })
-}
-
 function isKnownStaleDetailsWarning(message: string): boolean {
   return /language that was entered|Primary Marketplace Changed/i.test(message)
 }
@@ -501,7 +495,7 @@ export async function updateBookMetadata(
     throw new KdpClientError('KDP allows at most 7 keywords.')
   }
 
-  const dryRun = options.dryRun ?? false
+  const dryRun = options.dryRun ?? true
 
   return withKdpPage(async (page) => {
     await openDetailsPageWithRetry(page, format, titleId)
@@ -535,14 +529,14 @@ export async function updateBookMetadata(
       await ensureLanguageSelected(page, format, changes.language)
     }
 
-    await clickSaveOnDetailsPage(page)
+    await saveDraft(page)
 
     if (page.url().toLowerCase().includes('signin')) {
       throw new KdpAuthError()
     }
 
     return finalizeMetadataSave(page, titleId, format, changes, fillResult)
-  })
+  }, { access: dryRun ? 'read' : 'draft' })
 }
 
 export async function updateBookMetadataBatch(
@@ -557,7 +551,7 @@ export async function updateBookMetadataBatch(
     throw new KdpClientError('No updates provided.')
   }
 
-  const dryRun = options.dryRun ?? false
+  const dryRun = options.dryRun ?? true
   const results: KdpMetadataUpdateResult[] = []
 
   await withKdpPage(async (page) => {
@@ -589,7 +583,7 @@ export async function updateBookMetadataBatch(
         })
       }
     }
-  })
+  }, { access: dryRun ? 'read' : 'draft' })
 
   return {
     dryRun,
@@ -636,7 +630,7 @@ export async function updateBookMetadataOnPage(
     await ensureLanguageSelected(page, format, changes.language)
   }
 
-  await clickSaveOnDetailsPage(page)
+  await saveDraft(page)
 
   if (page.url().toLowerCase().includes('signin')) {
     throw new KdpAuthError()
@@ -672,7 +666,7 @@ export async function saveDetailsOnPage(
         })
       }
       const fillResult = await fillDetailsPage(page, format, changes)
-      await clickSaveOnDetailsPage(page)
+      await saveDraft(page)
       await page.waitForTimeout(5000)
       if (page.url().toLowerCase().includes('signin')) {
         throw new KdpAuthError()

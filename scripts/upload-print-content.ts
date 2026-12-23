@@ -83,7 +83,7 @@ async function main() {
     await kdpThrottle()
     const assetType = fileType === 'interior' ? 'KDP_PRINT_BOOK_PUBLISHER_INTERIOR' : 'KDP_PRINT_BOOK_PUBLISHER_COVER'
     const transferred = page.waitForResponse(r => r.request().method() === 'PUT' && new URL(r.url()).pathname.endsWith(`/${assetType}`),{timeout:60000})
-    await uploadFile(fileInput, filePath)
+    await uploadFile(fileInput, filePath, fileType)
     const transferResponse = await transferred
     if (!transferResponse.ok()) throw Error(`KDP file transfer failed (${transferResponse.status()}). No retry performed.`)
     // Upload completion is distinct from background PDF processing. Let KDP finish
@@ -109,7 +109,7 @@ async function main() {
     const after = await fetchPrintSetupContent(page,titleId,format)
     console.log(JSON.stringify({after}))
     if (after?.[fileType === 'interior' ? 'interiorFileName' : 'coverFileName'] !== path.basename(filePath)) throw Error('KDP did not persist uploaded filename. No retry performed.')
-  },{headless:false}))
+  },{headless:false,access:dryRun?'read':'draft'}))
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href)
   main().catch(e=>{console.error(e instanceof Error?e.message:String(e));process.exitCode=1})

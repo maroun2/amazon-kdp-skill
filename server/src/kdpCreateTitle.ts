@@ -5,6 +5,7 @@ import { setupPageUrl } from './kdpMetadata.js'
 import type { KdpBookFormat } from './metadataStore.js'
 import { bypassServerBusy, titleIdFromUrl } from './kdpWizard.js'
 import { dismissKdpOverlays } from './kdpUiHelpers.js'
+import { requireDraftAccess } from './writeGate.js'
 
 const CREATE_URL = 'https://kdp.amazon.com/en_US/create'
 
@@ -18,6 +19,7 @@ export async function createTitleOnPage(
   page: Page,
   format: KdpBookFormat,
 ): Promise<string> {
+  requireDraftAccess(page, 'create a title')
   await kdpGoto(page, CREATE_URL, { waitUntil: 'networkidle', timeout: 120_000 })
   if (page.url().toLowerCase().includes('signin')) throw new KdpAuthError()
 

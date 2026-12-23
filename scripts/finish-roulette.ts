@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { withKdpPage } from '../server/src/kdpMetadata.js'
 import { openSetupStep, setReleaseNow, ensureReleaseDateScheduled } from '../server/src/kdpCreateTitle.js'
 import {
-  approveManuscriptIfNeeded,
+  approvePrintProof,
   readContentFileStatus,
   saveContentPage,
 } from '../server/src/kdpContentWait.js'
@@ -18,8 +18,7 @@ const spec = JSON.parse(fs.readFileSync('output/Roulette_For_Babies.finish.json'
 await withKdpPage(
   async (page) => {
     await openContentPage(page, 'paperback', titleId)
-    const approved = await approveManuscriptIfNeeded(page)
-    console.log('Approved:', approved)
+    await approvePrintProof(page)
     await saveContentPage(page)
     await clickKdpSaveAndContinue(page).catch(() => saveContentPage(page))
     await page.waitForTimeout(5000)

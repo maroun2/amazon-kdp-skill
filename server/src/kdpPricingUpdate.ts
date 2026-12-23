@@ -11,8 +11,13 @@ import {
   type KdpBookMetadata,
   patchBookInCache,
 } from './metadataStore.js'
-import { clickKdpActionButton, dismissKdpOverlays } from './kdpUiHelpers.js'
+import { dismissKdpOverlays, saveDraft } from './kdpUiHelpers.js'
 import { gatherBlockers, recoverFromBlockers, type RecoveryAttempt } from './kdpRecovery.js'
+
+const PARSE_PRICING_FN = fs.readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '../browser/parseBookPricing.js'),
+  'utf8',
+)
 
 const FILL_PRICING_FN = fs.readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), '../browser/fillBookPricing.js'),
@@ -28,6 +33,7 @@ export type KdpPricingChanges = {
 }
 
 export type KdpPricingUpdateOptions = {
+  /** Default true: nothing is saved unless the caller passes false. */
   dryRun?: boolean
 }
 
@@ -70,13 +76,6 @@ async function fillPricingPage(
   ) as Promise<FillResult>
 }
 
-async function clickSaveOnPricingPage(page: Page): Promise<void> {
-  await clickKdpActionButton(page, {
-    buttonIds: ['save-announce', 'save-and-continue-announce'],
-    labels: ['Save as Draft', 'Save and Continue', 'Save and Publish', 'Save'],
-  })
-}
-
 /** Poll until KDP unlocks the pricing page (content processing complete). */
 export async function waitForPricingPageReady(
   page: Page,
@@ -115,7 +114,7 @@ async function isPricingPageReady(page: Page): Promise<boolean> {
   })()`) as Promise<boolean>
 }
 
-async function openPricingPageWithRetry(
+export async function openPricingPageWithRetry(
   page: Page,
   format: KdpBookFormat,
   titleId: string,
@@ -141,6 +140,48 @@ async function openPricingPageWithRetry(
   throw new KdpClientError(
     `KDP pricing page did not load for ${titleId} (${format}).`,
   )
+}
+
+/**
+ * Differences between the approved pricing and what the open pricing page shows.
+ * A value the page does not show counts as a difference: nothing unread goes live.
+ */
+export async function pricingMismatches(page: Page, changes: KdpPricingChanges): Promise<string[]> {
+  const shown = (await page.evaluate(`(() => ({
+    ...(${PARSE_PRICING_FN})(),
+    royaltyRate: document.querySelector('input[name="data[digital][royalty_rate]-radio"]:checked')?.value ||
+      document.querySelector('input[name="data[digital][royalty_rate]"]')?.value || '',
+  }))()`)) as {
+    listPriceUsd: string
+    prices: Record<string, string>
+    territory: string
+    royaltyPlan: string
+    royaltyRate: string
+    kdpSelect: boolean
+  }
+  const money = (v: string | undefined): string => {
+    const n = Number(String(v ?? '').replace(',', '.').trim())
+    return v && Number.isFinite(n) ? n.toFixed(2) : ''
+  }
+  const problems: string[] = []
+  const compare = (name: string, wanted: string, actual: string): void => {
+    if (!actual || wanted !== actual) problems.push(`${name}: approved ${wanted}, page shows ${actual || 'nothing'}`)
+  }
+  if (changes.listPriceUsd !== undefined) {
+    compare('listPriceUsd', money(changes.listPriceUsd), money(shown.listPriceUsd))
+  }
+  const markets: Record<string, string> = { USD: 'US', GBP: 'UK', EUR: 'DE' }
+  for (const [code, value] of Object.entries(changes.prices ?? {})) {
+    const key = code.toUpperCase()
+    compare(`prices.${key}`, money(value), money(shown.prices[key] ?? shown.prices[markets[key] ?? '']))
+  }
+  if (changes.territory !== undefined) compare('territory', changes.territory, shown.territory)
+  if (changes.royaltyPlan !== undefined) {
+    const rate = (v: string): string => v.match(/70|35/)?.[0] ?? ''
+    compare('royaltyPlan', rate(changes.royaltyPlan), rate(shown.royaltyRate || shown.royaltyPlan))
+  }
+  if (changes.kdpSelect !== undefined) compare('kdpSelect', String(changes.kdpSelect), String(shown.kdpSelect))
+  return problems
 }
 
 function pricingApplied(book: KdpBookMetadata, changes: KdpPricingChanges): boolean {
@@ -240,7 +281,8 @@ export async function updateBookPricingOnPage(
 
   for (let attempt = 1; attempt <= 4; attempt++) {
     await dismissKdpOverlays(page)
-    await clickSaveOnPricingPage(page)
+    // Throws DraftSaveUnavailableError when the page offers only "Save and Publish".
+    await saveDraft(page)
     await page.waitForTimeout(5000)
 
     onPageUsd = (await page.evaluate(`(() => {
@@ -333,11 +375,11 @@ export async function updateBookPricing(
   if (!titleId.trim()) throw new KdpClientError('titleId is required.')
   if (!hasChanges(changes)) throw new KdpClientError('No pricing changes provided.')
 
-  const dryRun = options.dryRun ?? false
+  const dryRun = options.dryRun ?? true
 
   return withKdpPage(
     async (page) => updateBookPricingOnPage(page, titleId, format, changes, dryRun),
-    { headless: false },
+    { headless: false, access: dryRun ? 'read' : 'draft' },
   )
 }
 
@@ -345,7 +387,7 @@ export async function updateBookPricingBatch(
   updates: Array<{ titleId: string; format: KdpBookFormat; changes: KdpPricingChanges }>,
   options: KdpPricingUpdateOptions = {},
 ): Promise<{ dryRun: boolean; results: KdpPricingUpdateResult[]; succeeded: number; failed: number }> {
-  const dryRun = options.dryRun ?? false
+  const dryRun = options.dryRun ?? true
   const results: KdpPricingUpdateResult[] = []
 
   for (let i = 0; i < updates.length; i++) {

@@ -2,7 +2,12 @@ import type { Page } from 'playwright'
 import { fetchBookMetadata } from './kdpMetadata.js'
 import type { KdpBookFormat } from './metadataStore.js'
 import { KdpClientError } from './kdpClient.js'
-import { clickKdpActionButton, dismissKdpOverlays } from './kdpUiHelpers.js'
+import type { ApprovalIntent } from './approvals.js'
+import { peekApproval } from './approvals.js'
+import { clickKdpActionButton, dismissKdpOverlays, saveDraft } from './kdpUiHelpers.js'
+import { setupTargetFromUrl } from './kdpWizard.js'
+import { type FileIdentity, lastUploadedFile } from './uploadLedger.js'
+import { pressIrreversible, requireDraftAccess } from './writeGate.js'
 
 export type ContentFileStatus = {
   manuscriptStatus: string
@@ -97,68 +102,65 @@ export async function waitForContentFileStatus(
   return finalStatus
 }
 
-/** auto-kdp update-content.ts: Launch Previewer → approve on preview page → return to content. */
-export async function approveManuscriptIfNeeded(page: Page): Promise<boolean> {
+const APPROVE_LABEL = /^approve\b/i
+
+/** What a print-proof approval covers: the two files the proof was made from. */
+export function proofIntent(
+  titleId: string,
+  format: KdpBookFormat,
+  files: { interior: FileIdentity | null; cover: FileIdentity | null },
+): ApprovalIntent {
+  return { action: 'approve-proof', titleId, format, values: { interior: files.interior, cover: files.cover } }
+}
+
+/** Files behind the open content page. The hash is null for files not uploaded by this tool. */
+async function proofFilesOnPage(page: Page, titleId: string, format: KdpBookFormat) {
+  const status = await readContentFileStatus(page)
+  const identify = async (kind: 'interior' | 'cover', file: string) => {
+    if (!file) return null
+    const sent = await lastUploadedFile(titleId, format, kind)
+    return { file, sha256: sent?.file === file ? sent.sha256 : 'unknown' }
+  }
+  return {
+    interior: await identify('interior', status.interiorFileName),
+    cover: await identify('cover', status.coverFileName),
+  }
+}
+
+/**
+ * Launch KDP's previewer from the open content page and approve the print proof.
+ * Needs an approve-proof approval for the files shown on the page; without one
+ * this throws ApprovalRequiredError before the previewer is opened.
+ */
+export async function approvePrintProof(page: Page): Promise<void> {
+  requireDraftAccess(page, 'approve the print proof')
+  const target = setupTargetFromUrl(page.url())
+  if (target?.step !== 'content') {
+    throw new KdpClientError('Open the content page of the book before approving its print proof.')
+  }
+  const intent = proofIntent(target.titleId, target.format,
+    await proofFilesOnPage(page, target.titleId, target.format))
+  await peekApproval(intent)
+
   await page.setViewportSize({ width: 1920, height: 1080 })
-  await dismissKdpOverlays(page)
-
-  const previewVisible = await page
-    .locator('#print-preview-noconfirm-announce, #print-preview-announce')
-    .first()
-    .isVisible({ timeout: 5000 })
-    .catch(() => false)
-  if (!previewVisible) return false
-
-  const urlBefore = page.url()
-  await dismissKdpOverlays(page)
   await clickKdpActionButton(page, {
     buttonIds: ['print-preview-noconfirm-announce', 'print-preview-announce'],
     labels: ['Launch Previewer', 'Preview book', 'Preview'],
-  }).catch(async () => {
-    await page.evaluate(`(() => {
-      const btn =
-        document.getElementById('print-preview-noconfirm-announce') ||
-        document.getElementById('print-preview-announce')
-      if (btn) btn.click()
-    })()`)
   })
-
-  await page
-    .waitForURL(/print-preview|printpreview|previewer/i, { timeout: 900_000 })
-    .catch(() =>
-      page.waitForFunction(
-        `(before) => /print-preview|printpreview|previewer/i.test(window.location.href)`,
-        urlBefore,
-        { timeout: 900_000 },
-      ),
-    )
+  await page.waitForURL(/print-preview|printpreview|previewer/i, { timeout: 900_000 })
   await page.waitForTimeout(5000)
   await dismissKdpOverlays(page)
 
-  const approved = (await page.evaluate(`(() => {
-    const link = document.querySelector('#printpreview_approve_button_enabled a')
-    if (link) {
-      link.click()
-      return true
-    }
-    for (const el of document.querySelectorAll('button, a.a-button-text, input[type="submit"]')) {
-      const text = (el.value || el.textContent || '').replace(/\\s+/g, ' ').trim()
-      if (/^Approve$/i.test(text)) {
-        el.click()
-        return true
-      }
-    }
-    return false
-  })()`)) as boolean
-
-  if (!approved) return false
+  await pressIrreversible(page, intent, {
+    control: page
+      .locator('#printpreview_approve_button_enabled a')
+      .or(page.getByRole('button', { name: APPROVE_LABEL })),
+    label: APPROVE_LABEL,
+  })
 
   await page
-    .waitForURL(/title-setup.*content|print-preview/, { timeout: 120_000 })
+    .waitForURL((url) => setupTargetFromUrl(url.href)?.step === 'content', { timeout: 120_000 })
     .catch(() => {})
-  await page.waitForSelector('#save-announce, #save-and-continue-announce', {
-    timeout: 120_000,
-  }).catch(() => {})
   await page.waitForTimeout(2000)
   await dismissKdpOverlays(page)
 
@@ -168,8 +170,6 @@ export async function approveManuscriptIfNeeded(page: Page): Promise<boolean> {
       document.querySelector('#generative-ai-content-checkbox')
     if (cb && !cb.checked) cb.click()
   })()`)
-
-  return true
 }
 
 export async function waitForContentReadyForPricing(
@@ -200,20 +200,5 @@ export async function waitForContentReadyForPricing(
 }
 
 export async function saveContentPage(page: Page): Promise<void> {
-  await dismissKdpOverlays(page)
-  try {
-    await clickKdpActionButton(page, {
-      buttonIds: ['save-announce', 'save-and-continue-announce'],
-      labels: ['Save as Draft', 'Save and Continue'],
-    })
-    return
-  } catch {
-    const draft = page.locator('#save-announce')
-    if (await draft.count()) {
-      await draft.click({ force: true, timeout: 15_000 })
-      await page.waitForLoadState('networkidle', { timeout: 120_000 }).catch(() => {})
-      return
-    }
-    throw new KdpClientError('Could not save content page.')
-  }
+  await saveDraft(page)
 }

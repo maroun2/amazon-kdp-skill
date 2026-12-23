@@ -13,9 +13,12 @@ import {
   patchBookInCache,
 } from './metadataStore.js'
 import { clickKdpActionButton, dismissKdpOverlays } from './kdpUiHelpers.js'
+import { ApprovalRequiredError } from './approvals.js'
+import { identifyFile, lastUploadedFile } from './uploadLedger.js'
+import { isGateError, requireDraftAccess } from './writeGate.js'
 import { gatherBlockers, runWithRecovery, type RecoveryAttempt } from './kdpRecovery.js'
 import {
-  approveManuscriptIfNeeded,
+  approvePrintProof,
   isSuccess,
   readContentFileStatus,
   saveContentPage,
@@ -46,6 +49,7 @@ export type KdpPrintContentSettings = {
 }
 
 export type KdpContentUploadOptions = {
+  /** Default true: nothing is uploaded unless the caller passes false. */
   dryRun?: boolean
   printSettings?: KdpPrintContentSettings
 }
@@ -86,10 +90,6 @@ function contentInputSelector(fileType: 'interior' | 'cover'): string {
   ].join(', ')
 }
 
-async function clickSaveOnContentPage(page: Page): Promise<void> {
-  await saveContentPage(page)
-}
-
 async function ensurePremiumColorSelected(page: Page): Promise<void> {
   await page.evaluate(`(() => {
     const premium = document.querySelector(
@@ -120,7 +120,7 @@ async function clearFailedContentUploads(page: Page): Promise<void> {
 async function uploadInteriorFile(page: Page, filePath: string): Promise<void> {
   await revealContentUpload(page, 'interior')
   const input = page.locator('#data-print-book-publisher-interior-file-upload-AjaxInput')
-  await uploadFile(input, filePath)
+  await uploadFile(input, filePath, 'interior')
   await waitForUploadSuccess(page, path.basename(filePath))
   await waitForContentFileStatus(page, 'manuscript', { timeoutMs: 300_000 }).catch(() => {})
 }
@@ -135,7 +135,7 @@ async function uploadCoverFile(page: Page, filePath: string): Promise<void> {
 
   const coverInput = page.locator('#data-print-book-publisher-cover-file-upload-AjaxInput')
   await coverInput.waitFor({ state: 'attached', timeout: 30_000 })
-  await uploadFile(coverInput, filePath)
+  await uploadFile(coverInput, filePath, 'cover')
 
   await waitForCoverUploadSuccessElement(page).catch(async () => {
     await waitForUploadSuccess(page, path.basename(filePath))
@@ -143,10 +143,22 @@ async function uploadCoverFile(page: Page, filePath: string): Promise<void> {
   })
 }
 
-function needsUpload(status: ContentFileStatus, kind: 'interior' | 'cover'): boolean {
-  return kind === 'interior'
-    ? !isSuccess(status.manuscriptStatus)
-    : !isSuccess(status.coverStatus)
+/**
+ * Skip an upload only when KDP holds this very file. A finished upload with the
+ * same name may be an older version of the book.
+ */
+async function needsUpload(
+  titleId: string,
+  format: KdpBookFormat,
+  status: ContentFileStatus,
+  kind: 'interior' | 'cover',
+  filePath: string,
+): Promise<boolean> {
+  if (!isSuccess(kind === 'interior' ? status.manuscriptStatus : status.coverStatus)) return true
+  const wanted = await identifyFile(filePath)
+  const onPage = kind === 'interior' ? status.interiorFileName : status.coverFileName
+  const sent = await lastUploadedFile(titleId, format, kind)
+  return onPage !== wanted.file || sent?.sha256 !== wanted.sha256
 }
 
 type ContentFileStatus = Awaited<ReturnType<typeof readContentFileStatus>>
@@ -249,12 +261,23 @@ export type CompletePrintContentSpec = {
   printSettings?: KdpPrintContentSettings
 }
 
+/** Approving the print proof is a separate decision and needs its own approval. */
+export type ProofState =
+  | { state: 'approved' | 'not-ready' }
+  | { state: 'approval-required'; code: string; detail: string }
+
 export type CompletePrintContentResult = {
   interiorUploaded: boolean
   coverUploaded: boolean
   isbn: string | null
+  proof: ProofState
   errors: string[]
   recoveryLog?: RecoveryAttempt[]
+}
+
+/** Intermediate save: the final one reports failure, a gate refusal always does. */
+async function saveIfPossible(page: Page): Promise<void> {
+  await saveContentPage(page).catch((e) => { if (isGateError(e)) throw e })
 }
 
 async function completePrintContentOnce(
@@ -277,11 +300,11 @@ async function completePrintContentOnce(
     status = await readContentFileStatus(page)
   }
 
-  const settings = { ...spec.printSettings, assignFreeIsbn: true }
+  const settings = { assignFreeIsbn: true, ...spec.printSettings }
   await fillPrintContentOnPage(page, settings)
   await ensurePremiumColorSelected(page)
   await page.waitForTimeout(2000)
-  await saveContentPage(page).catch(() => {})
+  await saveIfPossible(page)
 
   status = await readContentFileStatus(page)
   const interiorName = spec.interiorPath
@@ -289,48 +312,55 @@ async function completePrintContentOnce(
     : ''
   const coverName = spec.coverPath ? path.basename(spec.coverPath).replace(/\.[^.]+$/, '') : ''
 
-  const isbn = await assignFreeKdpIsbn(page)
-  if (!isbn) errors.push('Could not assign free KDP ISBN.')
-  else await saveContentPage(page).catch(() => {})
+  // Draft-level: an own ISBN can replace a free one until the book is published.
+  const isbn = settings.assignFreeIsbn ? await assignFreeKdpIsbn(page) : null
+  if (settings.assignFreeIsbn && !isbn) errors.push('Could not assign free KDP ISBN.')
+  else if (isbn) await saveIfPossible(page)
 
   status = await readContentFileStatus(page)
-  if (isSuccess(status.manuscriptStatus)) {
-    const preApproved = await approveManuscriptIfNeeded(page)
-    if (!preApproved) errors.push('Could not approve existing manuscript before cover upload.')
-    else await saveContentPage(page).catch(() => {})
+
+  for (const file of [spec.coverPath, spec.interiorPath]) {
+    if (file && !fs.existsSync(file)) throw new KdpClientError(`File not found: ${file}`)
   }
 
-  if (spec.coverPath && needsUpload(status, 'cover')) {
-    if (!fs.existsSync(spec.coverPath)) {
-      throw new KdpClientError(`Cover file not found: ${spec.coverPath}`)
-    }
+  if (spec.coverPath && await needsUpload(titleId, format, status, 'cover', spec.coverPath)) {
     try {
       await uploadCoverFile(page, spec.coverPath)
       status = await readContentFileStatus(page)
-      await saveContentPage(page).catch(() => {})
+      await saveIfPossible(page)
     } catch (e) {
+      if (isGateError(e)) throw e
       errors.push(e instanceof Error ? e.message : 'Cover upload failed.')
     }
   }
 
-  if (spec.interiorPath && needsUpload(status, 'interior')) {
-    if (!fs.existsSync(spec.interiorPath)) {
-      throw new KdpClientError(`Interior file not found: ${spec.interiorPath}`)
-    }
+  if (spec.interiorPath && await needsUpload(titleId, format, status, 'interior', spec.interiorPath)) {
     try {
       await uploadInteriorFile(page, spec.interiorPath)
       status = await readContentFileStatus(page)
-      await saveContentPage(page).catch(() => {})
+      await saveIfPossible(page)
     } catch (e) {
+      if (isGateError(e)) throw e
       errors.push(e instanceof Error ? e.message : 'Interior upload failed.')
     }
   }
 
-  const approved = await approveManuscriptIfNeeded(page)
-  if (!approved && !isSuccess(status.coverStatus)) {
-    errors.push('Could not launch previewer and approve manuscript.')
+  await saveContentPage(page)
+
+  // The draft is complete without this. Pricing stays locked until it is done.
+  let proof: ProofState = { state: 'not-ready' }
+  await openContentPage(page, format, titleId)
+  status = await readContentFileStatus(page)
+  if (isSuccess(status.manuscriptStatus) && isSuccess(status.coverStatus)) {
+    try {
+      await approvePrintProof(page)
+      proof = { state: 'approved' }
+      await openContentPage(page, format, titleId)
+    } catch (e) {
+      if (!(e instanceof ApprovalRequiredError)) throw e
+      proof = { state: 'approval-required', code: e.approvalCode, detail: e.message }
+    }
   }
-  await clickSaveOnContentPage(page)
 
   const parsePage = await page.context().newPage()
   let refreshed: KdpBookMetadata | null = null
@@ -355,6 +385,7 @@ async function completePrintContentOnce(
     ),
     coverUploaded: Boolean(!spec.coverPath || coverOk),
     isbn: refreshed?.isbn || isbn,
+    proof,
     errors,
   }
 }
@@ -365,6 +396,7 @@ export async function completePrintContentOnPage(
   format: KdpBookFormat,
   spec: CompletePrintContentSpec,
 ): Promise<CompletePrintContentResult> {
+  requireDraftAccess(page, 'upload print content')
   if (format !== 'paperback') {
     throw new KdpClientError('completePrintContentOnPage supports paperback only.')
   }
@@ -407,7 +439,8 @@ export async function uploadBookContentOnPage(
   filePath: string,
   options: KdpContentUploadOptions & { skipOpen?: boolean } = {},
 ): Promise<KdpContentUploadResult> {
-  const dryRun = options.dryRun ?? false
+  const dryRun = options.dryRun ?? true
+  if (!dryRun) requireDraftAccess(page, `upload the ${fileType}`)
 
   if (!dryRun && !fs.existsSync(filePath)) {
     throw new KdpClientError(`File not found: ${filePath}`)
@@ -446,7 +479,7 @@ export async function uploadBookContentOnPage(
     }
   }
 
-  await uploadFile(input, filePath)
+  await uploadFile(input, filePath, fileType)
   await page.waitForTimeout(3000)
 
   await page
@@ -459,7 +492,7 @@ export async function uploadBookContentOnPage(
     )
     .catch(() => {})
 
-  await clickSaveOnContentPage(page)
+  await saveContentPage(page)
 
   const parsePage = await page.context().newPage()
   let refreshed: KdpBookMetadata | null = null
@@ -498,7 +531,7 @@ export async function uploadBookContent(
 ): Promise<KdpContentUploadResult> {
   return withKdpPage(
     async (page) => uploadBookContentOnPage(page, titleId, format, fileType, filePath, options),
-    { headless: false },
+    { headless: false, access: (options.dryRun ?? true) ? 'read' : 'draft' },
   )
 }
 
@@ -529,7 +562,7 @@ export async function uploadBookContentBatch(
         titleId: uploads[i].titleId,
         format: uploads[i].format,
         fileType: uploads[i].fileType,
-        dryRun: options.dryRun ?? false,
+        dryRun: options.dryRun ?? true,
         uploaded: false,
         errors: [e instanceof Error ? e.message : 'Upload failed.'],
         book: null,

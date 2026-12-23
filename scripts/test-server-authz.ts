@@ -1,6 +1,6 @@
 /**
- * Offline regression tests for the HTTP hardening: loopback bind policy, Host /
- * Origin / token guards, one-shot approval tickets and the dryRun default.
+ * Offline regression tests for the HTTP hardening: bind policy, Host / Origin /
+ * token guards, the token file, the shared client, approvals and the dryRun default.
  *
  * Everything runs against 127.0.0.1 with a throw-away session directory that
  * holds no Amazon session, so a request that gets past the gate fails with
@@ -8,6 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import { spawn } from 'node:child_process'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -17,10 +18,16 @@ import express from 'express'
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kdp-authz-'))
 process.env.KDP_SESSION_DIR = dir
 process.env.KDP_APPROVALS_FILE = path.join(dir, 'approvals.json')
-for (const k of ['KDP_API_TOKEN', 'KDP_BIND_HOST', 'KDP_CORS_ORIGINS', 'KDP_ALLOWED_HOSTS']) delete process.env[k]
+for (const k of ['KDP_API_TOKEN', 'KDP_BIND_HOST', 'KDP_CORS_ORIGINS', 'KDP_ALLOWED_HOSTS', 'KDP_ALLOW_NETWORK', 'KDP_API_URL']) delete process.env[k]
 
-const { assertSafeBindConfig, installGuards, isLoopbackBind } = await import('../server/src/httpAuth.js')
-const { consumeApproval, mintApproval, ApprovalRequiredError } = await import('../server/src/approvals.js')
+const { assertSafeBindConfig, installGuards, isLoopbackBind, parseHostHeader, setRuntimeToken } = await import('../server/src/httpAuth.js')
+const { loadOrCreateApiToken } = await import('../server/src/apiToken.js')
+const { approveRequest, consumeApproval, listApprovals, requestApproval, revokeRequest, ApprovalRequiredError } = await import('../server/src/approvals.js')
+type Intent = Parameters<typeof consumeApproval>[0]
+
+const TOKEN = 'correct-horse-battery-staple-0123456789'
+const AUTH = { Authorization: `Bearer ${TOKEN}` }
+const base = { bindHost: '127.0.0.1', apiToken: TOKEN, networkOptIn: '', allowedOrigins: [] as string[], allowedHosts: [] as string[] }
 const { app, parsePricingUpdateBody, parsePublishBody, parseUpdateBody } = await import('../server/src/app.js')
 
 type Res = { status: number; headers: http.IncomingHttpHeaders; body: any }
@@ -71,20 +78,48 @@ async function serve(a: express.Express): Promise<{ port: number; close: () => P
 
 test.after(async () => { await fs.rm(dir, { recursive: true, force: true }) })
 
-test('bind policy: loopback by default, network bind needs a token', () => {
+test('bind policy: loopback by default; a network bind needs its own token and an explicit opt-in', () => {
   for (const h of ['127.0.0.1', '127.0.0.5', 'localhost', '::1']) assert.equal(isLoopbackBind(h), true, h)
-  for (const h of ['0.0.0.0', '::', '192.168.1.5', '203.0.113.7']) assert.equal(isLoopbackBind(h), false, h)
-  const base = { allowedOrigins: [], allowedHosts: [] }
-  assert.throws(() => assertSafeBindConfig({ ...base, bindHost: '0.0.0.0', apiToken: '' }), /Refusing to start/)
-  assert.throws(() => assertSafeBindConfig({ ...base, bindHost: '::', apiToken: '' }), /Refusing to start/)
-  assert.doesNotThrow(() => assertSafeBindConfig({ ...base, bindHost: '0.0.0.0', apiToken: 'secret' }))
-  assert.doesNotThrow(() => assertSafeBindConfig({ ...base, bindHost: '127.0.0.1', apiToken: '' }))
+  for (const h of ['0.0.0.0', '::', '192.168.1.5', '203.0.113.7', '127.0.0.999', '127.evil.example']) assert.equal(isLoopbackBind(h), false, h)
+  const net = { ...base, bindHost: '0.0.0.0' }
+  assert.throws(() => assertSafeBindConfig({ ...net, apiToken: '' }), /KDP_API_TOKEN[\s\S]*KDP_ALLOW_NETWORK/)
+  assert.throws(() => assertSafeBindConfig({ ...net, bindHost: '::', apiToken: '', networkOptIn: 'behind-tls' }), /KDP_API_TOKEN/)
+  assert.throws(() => assertSafeBindConfig(net), /KDP_ALLOW_NETWORK=behind-tls/)
+  assert.throws(() => assertSafeBindConfig({ ...net, networkOptIn: 'yes' }), /behind-tls/)
+  assert.throws(() => assertSafeBindConfig({ ...net, apiToken: 'short', networkOptIn: 'behind-tls' }), /at least 32/)
+  assert.throws(() => assertSafeBindConfig({ ...base, apiToken: 'short' }), /at least 32/)
+  assert.doesNotThrow(() => assertSafeBindConfig({ ...net, networkOptIn: 'behind-tls' }))
+  assert.doesNotThrow(() => assertSafeBindConfig({ ...base, apiToken: '' }), 'the token file is created after this check')
+})
+
+test('Host header: only exact host[:port] parses, so nothing can hide behind an IPv6 bracket', () => {
+  assert.equal(parseHostHeader('[::1]:3001')?.name, '[::1]')
+  assert.equal(parseHostHeader('LOCALHOST:3001')?.name, 'localhost')
+  for (const bad of ['[::1].evil.example', '[::1]evil', '[::1]:3001.evil', '[::1]:80:80', '[evil]', '[::1', '::1', 'a b', 'localhost:99999', 'x@localhost', '']) {
+    assert.equal(parseHostHeader(bad), null, bad)
+  }
+})
+
+test('token file: created 0600, reused, replaced when others could read it, never through a link', async () => {
+  const file = path.join(dir, 'tokens', 'api-token')
+  const first = await loadOrCreateApiToken(file)
+  assert.equal(first.created, true)
+  assert.ok(first.token.length >= 43)
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600)
+  assert.deepEqual(await loadOrCreateApiToken(file), { token: first.token, created: false })
+  await fs.chmod(file, 0o644)
+  const rotated = await loadOrCreateApiToken(file)
+  assert.notEqual(rotated.token, first.token)
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600)
+  await fs.rename(file, `${file}.real`)
+  await fs.symlink(`${file}.real`, file)
+  await assert.rejects(loadOrCreateApiToken(file), /symbolic link/)
 })
 
 test('guards: hostile Origin refused before the handler, no CORS reflection, rebinding Host refused', async () => {
   let handlerRuns = 0
   const a = express()
-  installGuards(a, { bindHost: '127.0.0.1', apiToken: '', allowedOrigins: ['http://ok.example'], allowedHosts: [] })
+  installGuards(a, { ...base, allowedOrigins: ['http://ok.example'] })
   a.use(express.json())
   a.all('/x', (_req, res) => { handlerRuns++; res.json({ ok: true }) })
   const s = await serve(a)
@@ -100,17 +135,19 @@ test('guards: hostile Origin refused before the handler, no CORS reflection, reb
     })
     assert.equal(preflight.headers['access-control-allow-origin'], undefined)
 
-    const ok = await request(s.port, 'GET', '/x', { headers: { Origin: 'http://ok.example' } })
+    const ok = await request(s.port, 'GET', '/x', { headers: { Origin: 'http://ok.example', ...AUTH } })
     assert.equal(ok.status, 200)
     assert.equal(ok.headers['access-control-allow-origin'], 'http://ok.example')
 
-    assert.equal((await request(s.port, 'GET', '/x')).status, 200, 'no Origin (CLI) passes')
+    assert.equal((await request(s.port, 'GET', '/x', { headers: AUTH })).status, 200, 'no Origin (CLI) passes')
 
     const rebind = await request(s.port, 'GET', '/x', { headers: { Host: 'rebind.example' } })
     assert.equal(rebind.status, 403)
     assert.equal(rebind.body.code, 'forbidden_host')
+    const suffix = await request(s.port, 'GET', '/x', { headers: { Host: '[::1].evil.example', ...AUTH } })
+    assert.equal(suffix.body.code, 'forbidden_host')
     for (const host of ['localhost:3001', '127.0.0.1:3001', '[::1]:3001']) {
-      assert.equal((await request(s.port, 'GET', '/x', { headers: { Host: host } })).status, 200, host)
+      assert.equal((await request(s.port, 'GET', '/x', { headers: { Host: host, ...AUTH } })).status, 200, host)
     }
     assert.equal(handlerRuns, 5)
   } finally { await s.close() }
@@ -118,7 +155,7 @@ test('guards: hostile Origin refused before the handler, no CORS reflection, reb
 
 test('guards: empty allowlist reflects no origin at all', async () => {
   const a = express()
-  installGuards(a, { bindHost: '127.0.0.1', apiToken: '', allowedOrigins: [], allowedHosts: [] })
+  installGuards(a, base)
   a.get('/x', (_req, res) => res.json({ ok: true }))
   const s = await serve(a)
   try {
@@ -131,118 +168,224 @@ test('guards: empty allowlist reflects no origin at all', async () => {
 
 test('guards: token required on every route, wrong/missing refused, KDP_ALLOWED_HOSTS honoured', async () => {
   const a = express()
-  installGuards(a, { bindHost: '127.0.0.1', apiToken: 'correct-horse', allowedOrigins: [], allowedHosts: ['kdp.internal'] })
+  installGuards(a, { ...base, allowedHosts: ['kdp.internal'] })
   a.get('/x', (_req, res) => res.json({ ok: true }))
   const s = await serve(a)
   try {
     assert.equal((await request(s.port, 'GET', '/x')).status, 401)
     assert.equal((await request(s.port, 'GET', '/x', { headers: { Authorization: 'Bearer nope' } })).status, 401)
-    assert.equal((await request(s.port, 'GET', '/x', { headers: { Authorization: 'Bearer correct-horse' } })).status, 200)
-    assert.equal((await request(s.port, 'GET', '/x', { headers: { 'X-KDP-Token': 'correct-horse' } })).status, 200)
-    const proxied = await request(s.port, 'GET', '/x', { headers: { Authorization: 'Bearer correct-horse', Host: 'kdp.internal:8443' } })
+    assert.equal((await request(s.port, 'GET', '/x', { headers: { Authorization: `Bearer ${TOKEN}` } })).status, 200)
+    assert.equal((await request(s.port, 'GET', '/x', { headers: { 'X-KDP-Token': TOKEN } })).status, 200)
+    const proxied = await request(s.port, 'GET', '/x', { headers: { Authorization: `Bearer ${TOKEN}`, Host: 'kdp.internal:8443' } })
     assert.equal(proxied.status, 200)
   } finally { await s.close() }
+
+  // Without any configured token the server serves nobody, on loopback too.
+  const open = express()
+  installGuards(open, { ...base, apiToken: '' })
+  open.get('/x', (_req, res) => res.json({ ok: true }))
+  const o = await serve(open)
+  try {
+    for (const headers of [{}, { Authorization: 'Bearer ' }, { 'X-KDP-Token': '' }] as Record<string, string>[]) {
+      assert.equal((await request(o.port, 'GET', '/x', { headers })).status, 401)
+    }
+  } finally { await o.close() }
 })
 
-test('approval tickets: scoped, single-use, expiring, race-free', async () => {
+test('approvals: bound to action, title, format and values; single-use, expiring, race-free', async () => {
   const fail = (p: Promise<unknown>, re: RegExp) => assert.rejects(p, (e: Error) => e instanceof ApprovalRequiredError && re.test(e.message))
+  const intent = (over: Partial<Intent> = {}): Intent => ({ action: 'publish', titleId: 'B0AAAA', format: 'paperback', values: { pricing: { listPriceUsd: '9.99', territory: 'worldwide' } }, ...over })
+  const code = async (i: Intent) => (await requestApproval(i)).code
 
-  await fail(consumeApproval({ action: 'delete', titleId: 'B0AAAA', format: 'paperback', token: undefined }), /No approval ticket/)
-  await fail(consumeApproval({ action: 'delete', titleId: 'B0AAAA', format: 'paperback', token: 'bogus' }), /Unknown/)
+  await fail(consumeApproval(intent()), /Not approved yet/)
+  await approveRequest(await code(intent()))
+  await fail(consumeApproval(intent({ action: 'delete' })), /Not approved/)
+  await fail(consumeApproval(intent({ titleId: 'B0BBBB' })), /Not approved/)
+  await fail(consumeApproval(intent({ format: 'kindle' })), /Not approved/)
+  await fail(consumeApproval(intent({ values: { pricing: { listPriceUsd: '0.99', territory: 'worldwide' } } })), /different values/)
+  await fail(consumeApproval(intent({ values: {} })), /different values/)
+  // Key order is not a difference.
+  await consumeApproval(intent({ values: { pricing: { territory: 'worldwide', listPriceUsd: '9.99' } } }))
+  await fail(consumeApproval(intent()), /already used/)
 
-  const t = await mintApproval({ action: 'delete', titleId: 'B0AAAA', format: 'paperback' })
-  await fail(consumeApproval({ action: 'archive', titleId: 'B0AAAA', format: 'paperback', token: t.token }), /do not transfer/)
-  await fail(consumeApproval({ action: 'delete', titleId: 'B0BBBB', format: 'paperback', token: t.token }), /do not transfer/)
-  await fail(consumeApproval({ action: 'delete', titleId: 'B0AAAA', format: 'kindle', token: t.token }), /do not transfer/)
-  await consumeApproval({ action: 'delete', titleId: 'B0AAAA', format: 'paperback', token: t.token })
-  await fail(consumeApproval({ action: 'delete', titleId: 'B0AAAA', format: 'paperback', token: t.token }), /already used/)
-
-  const short = await mintApproval({ action: 'unpublish', titleId: 'B0CCCC', format: 'kindle', ttlMs: 20 })
+  const short = intent({ titleId: 'B0CCCC' })
+  await approveRequest(await code(short), 20)
   await new Promise((r) => setTimeout(r, 60))
-  await fail(consumeApproval({ action: 'unpublish', titleId: 'B0CCCC', format: 'kindle', token: short.token }), /expired/)
+  await fail(consumeApproval(short), /expired/)
+  await assert.rejects(approveRequest(await code(short), 24 * 60 * 60 * 1000), /at most 120 minutes/)
 
-  // Ten simultaneous spends of one ticket: exactly one may win.
-  const race = await mintApproval({ action: 'delete', titleId: 'B0DDDD', format: 'paperback' })
-  const results = await Promise.allSettled(
-    Array.from({ length: 10 }, () =>
-      consumeApproval({ action: 'delete', titleId: 'B0DDDD', format: 'paperback', token: race.token }),
-    ),
-  )
+  const gone = intent({ titleId: 'B0EEEE' })
+  await approveRequest(await code(gone))
+  await revokeRequest((await listApprovals()).find((r) => r.titleId === 'B0EEEE')!.code)
+  await fail(consumeApproval(gone), /Not approved/)
+
+  // Ten simultaneous spends of one approval: exactly one may win.
+  const race = intent({ titleId: 'B0DDDD' })
+  await approveRequest(await code(race))
+  const results = await Promise.allSettled(Array.from({ length: 10 }, () => consumeApproval(race)))
   assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1)
 
-  // Concurrent mints must not lose each other (shared-array / lost-update regressions).
-  const minted = await Promise.all(
-    Array.from({ length: 8 }, (_, i) => mintApproval({ action: 'delete', titleId: `B0M${i}`, format: 'paperback' })),
-  )
-  for (const [i, m] of minted.entries()) {
-    await consumeApproval({ action: 'delete', titleId: `B0M${i}`, format: 'paperback', token: m.token })
-  }
-  const stat = await fs.stat(process.env.KDP_APPROVALS_FILE!)
-  assert.equal(stat.mode & 0o077, 0, 'ticket file must be private')
+  // Values edited in the file after the person read them do not become approved.
+  const file = process.env.KDP_APPROVALS_FILE!
+  const forged = await code(intent({ titleId: 'B0FFFF' }))
+  const data = JSON.parse(await fs.readFile(file, 'utf8'))
+  data.records.find((r: { code: string }) => r.code === forged).values = { pricing: { listPriceUsd: '1.00' } }
+  await fs.writeFile(file, JSON.stringify(data))
+  await assert.rejects(approveRequest(forged), /altered/)
+  assert.equal((await fs.stat(file)).mode & 0o077, 0, 'approvals file must be private')
 })
 
-test('real app: destructive routes demand a ticket; a valid ticket reaches the KDP layer and stops at auth', async () => {
+test('real app: no token no answer; destructive routes need an approval, which survives a failure before the click', async () => {
   const s = await serve(app)
+  const post = (url: string, json: unknown, headers: Record<string, string> = AUTH) => request(s.port, 'POST', url, { json, headers })
   try {
+    assert.equal((await post('/api/kdp/titles/delete', {}, {})).status, 401, 'nothing configured yet')
+    setRuntimeToken(TOKEN)
+    assert.equal((await post('/api/kdp/titles/delete', {}, {})).status, 401)
+    assert.equal((await request(s.port, 'GET', '/api/kdp/health')).status, 401, 'health too')
+
+    const body = { titleId: 'B0FAKE0001', format: 'paperback' }
     for (const action of ['delete', 'unpublish', 'archive']) {
-      const r = await request(s.port, 'POST', `/api/kdp/titles/${action}`, { json: { titleId: 'B0FAKE0001', format: 'paperback' } })
+      const r = await post(`/api/kdp/titles/${action}`, { ...body, approval: 'old-style-token' })
       assert.equal(r.status, 403, action)
       assert.equal(r.body.code, 'approval_required')
-      assert.equal(r.body.remedy, `npm run approve -- ${action} B0FAKE0001 paperback`)
+      assert.equal(r.body.remedy, `npm run approve -- ${r.body.approvalCode}`)
+      assert.match(r.body.summary, new RegExp(`${action} B0FAKE0001 \\(paperback\\)`))
+    }
+    const refused = await post('/api/kdp/titles/delete', body)
+    await approveRequest(refused.body.approvalCode)
+    for (let i = 0; i < 2; i++) {
+      const passed = await post('/api/kdp/titles/delete', body)
+      assert.equal(passed.status, 401, 'approved, then stopped by the missing Amazon session (no browser started)')
+      assert.equal(passed.body.code, 'auth_required')
     }
 
-    const other = await mintApproval({ action: 'delete', titleId: 'B0OTHER', format: 'paperback' })
-    const wrongBook = await request(s.port, 'POST', '/api/kdp/titles/delete', {
-      json: { titleId: 'B0FAKE0001', format: 'paperback', approval: other.token },
-    })
-    assert.equal(wrongBook.status, 403)
-
-    const t = await mintApproval({ action: 'delete', titleId: 'B0FAKE0001', format: 'paperback' })
-    const body = { titleId: 'B0FAKE0001', format: 'paperback', approval: t.token }
-    const passed = await request(s.port, 'POST', '/api/kdp/titles/delete', { json: body })
-    assert.equal(passed.status, 401, 'past the gate, stopped by the missing Amazon session (no browser started)')
-    assert.equal(passed.body.code, 'auth_required')
-    const replay = await request(s.port, 'POST', '/api/kdp/titles/delete', { json: body })
-    assert.equal(replay.status, 403, 'ticket is spent even though the action failed')
-    assert.match(replay.body.error, /already used/)
-
-    // Hostile browser origin never reaches a handler on the real app.
-    const evil = await request(s.port, 'POST', '/api/kdp/titles/delete', {
-      headers: { Origin: 'https://evil.example' }, json: { titleId: 'B0FAKE0001', format: 'paperback' },
-    })
-    assert.equal(evil.status, 403)
+    const evil = await post('/api/kdp/titles/delete', body, { ...AUTH, Origin: 'https://evil.example' })
     assert.equal(evil.body.code, 'forbidden_origin')
     assert.equal(evil.headers['access-control-allow-origin'], undefined)
   } finally { await s.close() }
 })
 
-test('real app: live publish needs a ticket, dry-run publish and draft save do not', async () => {
+test('real app: publish, create and categories', async () => {
+  setRuntimeToken(TOKEN)
   const s = await serve(app)
+  const post = (url: string, json: unknown) => request(s.port, 'POST', url, { json, headers: AUTH })
+  const spec = { format: 'paperback', titleId: 'B0FAKE0002', publish: true, pricing: { listPriceUsd: '9.99' } }
   try {
-    const live = await request(s.port, 'POST', '/api/kdp/publish', {
-      json: { format: 'paperback', titleId: 'B0FAKE0002', publish: true, dryRun: false },
-    })
+    const live = await post('/api/kdp/publish', { ...spec, dryRun: false })
     assert.equal(live.status, 403)
-    assert.equal(live.body.code, 'approval_required')
-    const created = await request(s.port, 'POST', '/api/kdp/publish', {
-      json: { format: 'paperback', create: true, publish: true, dryRun: false },
-    })
-    assert.equal(created.status, 403)
-    assert.equal(created.body.titleId, 'new')
-    // Missing dryRun means dry run: no ticket is asked for, and publish:true on a
-    // dry run is refused by publishBook itself before any browser starts.
-    const implicit = await request(s.port, 'POST', '/api/kdp/publish', {
-      json: { format: 'paperback', titleId: 'B0FAKE0002', publish: true },
-    })
-    assert.equal(implicit.status, 502)
-    assert.match(implicit.body.error, /Cannot publish with dryRun=true/)
-    // A draft save without publish needs no ticket; it stops at the absent Amazon session.
-    const draft = await request(s.port, 'POST', '/api/kdp/publish', {
-      json: { format: 'paperback', titleId: 'B0FAKE0002', dryRun: false },
-    })
-    assert.equal(draft.status, 401)
-    assert.equal(draft.body.code, 'auth_required')
+    assert.match(live.body.summary, /listPriceUsd: 9\.99/)
+    for (const [bad, why] of [
+      [{ ...spec, create: true, dryRun: false }, /not both/],
+      [{ ...spec, titleId: undefined, create: true, dryRun: false }, /run that creates it/],
+      [{ ...spec, titleId: undefined, dryRun: false }, /titleId is required/],
+      [{ ...spec, pricing: undefined, dryRun: false }, /listPriceUsd/],
+      [{ ...spec, content: { printSettings: { trimWidth: 8 } } }, /printSettings/],
+    ] as const) {
+      const r = await post('/api/kdp/publish', bad)
+      assert.equal(r.status, 400)
+      assert.match(r.body.error, why)
+    }
+    // Neither a dry run nor a draft save needs an approval; both stop at the absent session.
+    assert.equal((await post('/api/kdp/publish', spec)).body.code, 'auth_required')
+    assert.equal((await post('/api/kdp/publish', { ...spec, publish: false, dryRun: false })).body.code, 'auth_required')
+    // Missing dryRun creates nothing and opens no browser.
+    assert.deepEqual((await post('/api/kdp/titles/create', { format: 'kindle' })).body, { dryRun: true, titleId: null, url: null })
+    assert.equal((await post('/api/kdp/titles/create', { format: 'kindle', dryRun: false })).body.code, 'auth_required')
+    const printed = parsePublishBody({ ...spec, content: { printSettings: { trimWidthIn: 8.5 } } })
+    assert.deepEqual((printed as { content: unknown }).content, { printSettings: { trimWidthIn: 8.5 } })
   } finally { await s.close() }
+})
+
+/** Run a script as a user would, against a stub or the real app. */
+function run(args: string[], env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, args, { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = ''
+    let err = ''
+    child.stdout.on('data', (c) => (out += c))
+    child.stderr.on('data', (c) => (err += c))
+    child.on('close', (code) => resolve({ code, out, err }))
+  })
+}
+
+test('scripts: documented usage works with the token file, over IPv6 too, and prints no secret', async () => {
+  const token = (await loadOrCreateApiToken(path.join(dir, 'api-token'))).token
+  setRuntimeToken(token)
+  const got: Array<{ url: string; body: any; auth?: string }> = []
+  const a = express()
+  installGuards(a, { ...base, apiToken: token })
+  a.use(express.json())
+  a.all(/.*/, (req, res) => { got.push({ url: req.url, body: req.body, auth: req.get('authorization') }); res.json({ success: true, errors: [], approvals: [{ code: 'ABC234', approved: false, summary: 'publish X' }] }) })
+  const v6 = http.createServer(a)
+  await new Promise<void>((r) => v6.listen(0, '::1', r))
+  const url = { KDP_API_URL: `http://[::1]:${(v6.address() as { port: number }).port}` }
+  const spec = path.join(dir, 'spec.json')
+  await fs.writeFile(spec, JSON.stringify({ format: 'paperback', titleId: 'B0FAKE0003', dryRun: false }))
+  const updates = path.join(dir, 'updates.json')
+  await fs.writeFile(updates, JSON.stringify({ dryRun: false, updates: [{ titleId: 'B0FAKE0003', format: 'paperback', changes: { title: 'T' } }] }))
+  try {
+    const cases: Array<[string[], string, unknown]> = [
+      [['scripts/publish-book.mjs', spec], '/api/kdp/publish', true],
+      [['scripts/publish-book.mjs', spec, '--live'], '/api/kdp/publish', false],
+      [['scripts/publish-book.mjs', '--live', spec], '/api/kdp/publish', false],
+      [['scripts/kdp-cli.mjs', 'publish', spec], '/api/kdp/publish', true],
+      [['scripts/update-kdp-metadata.mjs', updates], '/api/kdp/metadata/update', true],
+      [['scripts/update-kdp-metadata.mjs', updates, '--live'], '/api/kdp/metadata/update', false],
+      [['scripts/kdp-cli.mjs', 'title-create', 'paperback'], '/api/kdp/titles/create', true],
+      [['scripts/kdp-cli.mjs', 'title-delete', 'B0FAKE0003', 'paperback'], '/api/kdp/titles/delete', undefined],
+      [['scripts/kdp-cli.mjs', 'api', 'POST', '/api/kdp/pricing/update', '{"dryRun":true}'], '/api/kdp/pricing/update', true],
+      [['scripts/kdp-cli.mjs', 'title-archive', 'B0FAKE0003', 'paperback'], '/api/kdp/titles/archive', undefined],
+    ]
+    const runs = await Promise.all(cases.map(([args]) => run(args, url)))
+    cases.forEach(([args, , ], i) => {
+      assert.equal(runs[i].code, 0, `${args.join(' ')}: ${runs[i].err}`)
+      assert.equal((runs[i].out + runs[i].err).includes(token), false)
+    })
+    assert.ok(got.every((r) => r.auth === `Bearer ${token}`))
+    const seen = got.map((r) => `${r.url} ${r.body.dryRun}`).sort()
+    assert.deepEqual(seen, cases.map(([, path_, dry]) => `${path_} ${dry}`).sort())
+
+    // Wrong usage says so and sends nothing.
+    const before = got.length
+    for (const args of [['scripts/publish-book.mjs'], ['scripts/publish-book.mjs', spec, '--approval', 'x']]) {
+      const r = await run(args, url)
+      assert.equal(r.code, 2)
+      assert.match(r.err, /Usage: npm run publish:book/)
+    }
+    assert.equal(got.length, before)
+  } finally { await new Promise<void>((r) => v6.close(() => r())) }
+})
+
+test('client: the token never goes to a stranger on the port, nor over plain http to another machine', async () => {
+  await loadOrCreateApiToken(path.join(dir, 'api-token'))
+  const headers: http.IncomingHttpHeaders[] = []
+  const squatter = http.createServer((req, res) => { headers.push(req.headers); res.setHeader('Content-Type', 'application/json'); res.end('{"proof":"00","ok":true}') })
+  await new Promise<void>((r) => squatter.listen(0, '127.0.0.1', r))
+  const port = (squatter.address() as { port: number }).port
+  try {
+    const r = await run(['scripts/kdp-cli.mjs', 'status'], { KDP_API_URL: `http://127.0.0.1:${port}` })
+    assert.equal(r.code, 1)
+    assert.match(r.err, /does not know this user's API token/)
+    assert.equal(headers.length, 1, 'only the challenge was sent')
+    assert.equal(headers[0].authorization, undefined)
+    const far = await run(['scripts/kdp-cli.mjs', 'status'], { KDP_API_URL: 'http://192.0.2.1:3001' })
+    assert.match(far.err, /plain http/)
+  } finally { await new Promise<void>((r) => squatter.close(() => r())) }
+})
+
+test('approve command: approves by code, shows the values, refuses nonsense', async () => {
+  const cli = (...args: string[]) => run(['node_modules/tsx/dist/cli.mjs', 'scripts/kdp-approve.ts', ...args], {})
+  const intent: Intent = { action: 'publish', titleId: 'B0CLI00001', format: 'kindle', values: { pricing: { listPriceUsd: '4.99' } } }
+  const { code } = await requestApproval(intent)
+  const [shown, wrong, long] = await Promise.all([cli('show', code), cli('delete', 'B0CLI00001', 'kindle'), cli(code, '--ttl', '9999')])
+  assert.match(shown.out, /waiting for approval[\s\S]*listPriceUsd: 4\.99/)
+  assert.equal(wrong.code, 2)
+  assert.equal(long.code, 2)
+  const ok = await cli(code.toLowerCase())
+  assert.equal(ok.code, 0, ok.err)
+  assert.match(ok.out, /Approved [A-Z0-9]{6} once, until/)
+  await consumeApproval(intent)
 })
 
 test('dryRun defaults to true unless the caller sends boolean false', () => {
@@ -256,6 +399,7 @@ test('dryRun defaults to true unless the caller sends boolean false', () => {
   assert.equal(dry(parseUpdateBody({ ...change, dryRun: false })), false)
   assert.equal(dry(parsePricingUpdateBody(price)), true)
   assert.equal(dry(parsePricingUpdateBody({ ...price, dryRun: false })), false)
+  assert.equal(dry(parsePublishBody({ format: 'paperback', titleId: 'B0X', dryRun: 'false' })), true)
   assert.equal(dry(parsePublishBody({ format: 'paperback', titleId: 'B0X' })), true)
   assert.equal(dry(parsePublishBody({ format: 'paperback', titleId: 'B0X', dryRun: false })), false)
 })

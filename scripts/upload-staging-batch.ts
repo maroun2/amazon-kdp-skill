@@ -1,19 +1,19 @@
 #!/usr/bin/env tsx
 /**
  * Upload all pending books from Picture_Book_Generator/kdp_staging sequentially.
+ * Dry run unless --live. Saves drafts only; never publishes.
  */
 import fs from 'node:fs/promises'
-import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseKdpUploaderFile } from '../lib/parseKdpUploaderWorkbook.js'
+import { PUBLISH_TIMEOUT_MS, request } from './lib/apiClient.mjs'
 import { sanitizeDescriptionHtml } from '../server/src/kdpMetadataUpdate.js'
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const STAGING = '/Users/joshuaattridge/Documents/Personal/Picture_Book_Generator/kdp_staging'
 const XLSX = `${STAGING}/KDPUploader.xlsx`
-const API_BASE = (process.env.KDP_API_URL || 'http://localhost:3001').replace(/\/$/, '')
-const PUBLISH_TIMEOUT_MS = 1_200_000
+const live = process.argv.includes('--live')
 
 type BookJob = {
   title: string
@@ -30,63 +30,19 @@ const BOOKS: BookJob[] = [
   { title: 'Lottery For Babies', create: false, titleId: 'TJANS9C34C6' },
 ]
 
-function postJson(url: string, body: unknown): Promise<{ ok: boolean; status: number; data: unknown }> {
-  return new Promise((resolve, reject) => {
-    const payload = JSON.stringify(body)
-    const target = new URL(url)
-    const req = http.request(
-      {
-        hostname: target.hostname,
-        port: target.port || 80,
-        path: target.pathname,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payload),
-        },
-        timeout: PUBLISH_TIMEOUT_MS,
-      },
-      (res) => {
-        let data = ''
-        res.on('data', (chunk) => {
-          data += chunk
-        })
-        res.on('end', () => {
-          try {
-            resolve({
-              ok: (res.statusCode ?? 500) >= 200 && (res.statusCode ?? 500) < 300,
-              status: res.statusCode ?? 500,
-              data: JSON.parse(data || '{}'),
-            })
-          } catch {
-            resolve({ ok: false, status: res.statusCode ?? 500, data: data })
-          }
-        })
-      },
-    )
-    req.on('error', reject)
-    req.on('timeout', () => {
-      req.destroy()
-      reject(new Error('Publish request timed out.'))
-    })
-    req.write(payload)
-    req.end()
-  })
-}
-
 async function buildSpec(job: BookJob) {
   const spec = parseKdpUploaderFile(XLSX, {
     assetsDir: STAGING,
     format: 'paperback',
     titleMatch: job.title,
-    dryRun: false,
+    dryRun: !live,
     publish: false,
   })
   if (spec.details?.descriptionHtml) {
     spec.details.descriptionHtml = sanitizeDescriptionHtml(spec.details.descriptionHtml)
   }
   spec.create = job.create
-  spec.dryRun = false
+  spec.dryRun = !live
   spec.publish = false
   if (!job.create && job.titleId) {
     spec.titleId = job.titleId
@@ -110,8 +66,8 @@ async function main() {
     console.log('Spec:', specPath)
 
     try {
-      const res = await postJson(`${API_BASE}/api/kdp/publish`, spec)
-      const data = res.data as {
+      const res = await request('/api/kdp/publish', { method: 'POST', body: spec, timeoutMs: PUBLISH_TIMEOUT_MS })
+      const data = res.json() as {
         titleId?: string | null
         errors?: string[]
         steps?: Array<{ step: string; success: boolean; errors: string[] }>

@@ -1,78 +1,40 @@
 #!/usr/bin/env node
 /**
- * Batch-update KDP book metadata via the local sync server.
+ * Batch-update KDP book metadata via the local server. Dry run unless --live.
  *
- * Usage:
- *   node scripts/update-kdp-metadata.mjs updates.json
- *   node scripts/update-kdp-metadata.mjs updates.json --dry-run
+ *   npm run update:metadata -- updates.json          fill the forms, save nothing
+ *   npm run update:metadata -- updates.json --live   save the drafts
  *
- * Example updates.json:
- * {
- *   "dryRun": false,
- *   "updates": [
- *     {
- *       "titleId": "B012345678",
- *       "format": "paperback",
- *       "changes": {
- *         "keywords": ["ai for babies", "funny baby book"],
- *         "description": "New hook paragraph.\n\nSecond paragraph."
- *       }
- *     }
- *   ]
- * }
+ * updates.json: { "updates": [ { "titleId": "...", "format": "paperback", "changes": { ... } } ] }
+ * "dryRun" in the file is ignored; only --live saves.
  */
 import fs from 'node:fs/promises'
-import { AUTH_HEADERS } from './lib/apiAuth.mjs'
-
-const API_BASE = (process.env.KDP_API_URL || 'http://localhost:3001').replace(/\/$/, '')
+import { api, PUBLISH_TIMEOUT_MS } from './lib/apiClient.mjs'
 
 async function main() {
   const args = process.argv.slice(2)
-  const dryRunFlag = args.includes('--dry-run')
-  const fileArg = args.find((a) => !a.startsWith('--'))
-
-  if (!fileArg) {
-    console.error('Usage: node scripts/update-kdp-metadata.mjs <updates.json> [--dry-run]')
-    process.exit(1)
+  const unknown = args.find((a) => a.startsWith('--') && a !== '--live' && a !== '--dry-run')
+  const files = args.filter((a) => !a.startsWith('--'))
+  if (unknown || files.length !== 1 || (args.includes('--live') && args.includes('--dry-run'))) {
+    console.error('Usage: npm run update:metadata -- updates.json [--live]')
+    process.exit(2)
   }
-
-  const raw = JSON.parse(await fs.readFile(fileArg, 'utf8'))
+  const raw = JSON.parse(await fs.readFile(files[0], 'utf8'))
   const updates = raw.updates ?? raw
-  const dryRun = dryRunFlag || raw.dryRun === true
-
   if (!Array.isArray(updates) || updates.length === 0) {
-    console.error('JSON must contain an "updates" array with at least one entry.')
-    process.exit(1)
+    throw new Error('JSON must contain an "updates" array with at least one entry.')
   }
-
-  const endpoint =
-    updates.length === 1 && !raw.forceBatch
-      ? '/api/kdp/metadata/update'
-      : '/api/kdp/metadata/update/batch'
-
-  const body =
-    endpoint.endsWith('/batch')
-      ? { updates, dryRun }
-      : {
-          titleId: updates[0].titleId,
-          format: updates[0].format,
-          changes: updates[0].changes,
-          dryRun,
-        }
-
-  const res = await fetch(`${API_BASE}${endpoint}`, {
+  const dryRun = !args.includes('--live')
+  const single = updates.length === 1 && !raw.forceBatch
+  const data = await api(single ? '/api/kdp/metadata/update' : '/api/kdp/metadata/update/batch', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
-    body: JSON.stringify(body),
+    body: single
+      ? { titleId: updates[0].titleId, format: updates[0].format, changes: updates[0].changes, dryRun }
+      : { updates, dryRun },
+    timeoutMs: PUBLISH_TIMEOUT_MS,
   })
-
-  const data = await res.json()
-  if (!res.ok) {
-    console.error(`Error (${res.status}):`, data.error || data)
-    process.exit(1)
-  }
-
   console.log(JSON.stringify(data, null, 2))
+  if (dryRun) console.error('Dry run: nothing was saved. Add --live to save.')
 }
 
 main().catch((e) => {

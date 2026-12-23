@@ -80,8 +80,15 @@ test('rolling hour blocks 21st upload, frees exact boundary, rejects clock rollb
 })
 
 test('failed transfer counts, ledger survives restarts, corrupt ledger blocks', async () => {
-  const input = {setInputFiles: async () => { throw new Error('uncertain transfer') }} as unknown as Locator
-  await assert.rejects(uploadFile(input,'fixture.pdf'),/uncertain transfer/)
+  const {installWriteGate} = await import('../server/src/writeGate.js')
+  const context = {pages:()=>[],exposeBinding:async()=>{},addInitScript:async()=>{},request:{fetch:async()=>{}}} as unknown as BrowserContext
+  const input = {page:()=>({context:()=>context,url:()=>'https://kdp.amazon.com/'}),setInputFiles: async () => { throw new Error('uncertain transfer') }} as unknown as Locator
+  const file = path.join(dir,'fixture.pdf')
+  await fs.writeFile(file,'fixture')
+  await assert.rejects(uploadFile(input,file,'interior'),{code:'write_blocked'})
+  await assert.rejects(fs.access(path.join(dir,'uploads.json')),{code:'ENOENT'},'a refused upload reserves nothing')
+  await installWriteGate(context,'draft')
+  await assert.rejects(uploadFile(input,file,'interior'),/uncertain transfer/)
   assert.equal(JSON.parse(await fs.readFile(path.join(dir,'uploads.json'),'utf8')).length,1)
   for (let i=1;i<20;i++) await reserveUpload()
   await assert.rejects(reserveUpload(),UploadLimitError)
@@ -132,13 +139,19 @@ test('parser, tunnel and challenge errors cannot request another login', async (
 
 test('CLI preserves tunnel and parser failure codes without reporting disconnected', async () => {
   const http = await import('node:http')
+  const {createHmac} = await import('node:crypto')
   let code = 'egress_down'
-  const fixture = http.createServer((_req,res)=>{ res.writeHead(code === 'egress_down' ? 503 : 502,{'Content-Type':'application/json'}); res.end(JSON.stringify({code,error:'fixture failure'})) })
+  const token = 'fixture-token-0123456789-0123456789'
+  const fixture = http.createServer((req,res)=>{
+    const nonce = new URL(req.url!,'http://x').searchParams.get('nonce')
+    if (nonce) return void res.end(JSON.stringify({proof:createHmac('sha256',token).update(`kdp-server:${nonce}`).digest('hex')}))
+    res.writeHead(code === 'egress_down' ? 503 : 502,{'Content-Type':'application/json'}); res.end(JSON.stringify({code,error:'fixture failure'}))
+  })
   await new Promise<void>(resolve=>fixture.listen(0,'127.0.0.1',resolve))
   const address = fixture.address() as {port:number}
   try {
     for (code of ['egress_down','kdp']) {
-      const cli = spawn(process.execPath,['scripts/kdp-cli.mjs','status'],{cwd:process.cwd(),env:{...process.env,KDP_API_URL:`http://127.0.0.1:${address.port}`},stdio:['ignore','pipe','pipe']})
+      const cli = spawn(process.execPath,['scripts/kdp-cli.mjs','status'],{cwd:process.cwd(),env:{...process.env,KDP_API_TOKEN:token,KDP_API_URL:`http://127.0.0.1:${address.port}`},stdio:['ignore','pipe','pipe']})
       let stderr = ''; let stdout = ''
       cli.stderr.on('data',chunk=>{stderr+=chunk})
       cli.stdout.on('data',chunk=>{stdout+=chunk})

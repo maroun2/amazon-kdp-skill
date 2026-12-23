@@ -13,6 +13,7 @@ const BOOKS: Array<{ title: string; titleId?: string }> = [
 for (const book of BOOKS) {
   console.log(`\n========== ${book.title} ==========\n`)
   const args = ['tsx', 'scripts/upload-one-staging-book.ts', '--title', book.title]
+  if (process.argv.includes('--live')) args.push('--live')
   if (book.titleId) args.push('--titleId', book.titleId)
   const res = spawnSync('npx', args, { stdio: 'inherit', cwd: process.cwd() })
   if (res.status !== 0) {

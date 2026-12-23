@@ -5,22 +5,10 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { AUTH_HEADERS, withAuth } from './lib/apiAuth.mjs'
+import { api, PUBLISH_TIMEOUT_MS, request } from './lib/apiClient.mjs'
 
-const API_BASE = (process.env.KDP_API_URL || 'http://localhost:3001').replace(/\/$/, '')
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
-
-async function api(pathname, options = {}) {
-  const res = await fetch(`${API_BASE}${pathname}`, withAuth(options))
-  const contentType = res.headers.get('content-type') || ''
-  if (contentType.includes('application/json')) {
-    const data = await res.json()
-    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { code: data.code ?? 'unknown', status: res.status })
-    return data
-  }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res
-}
+const print = (value) => console.log(JSON.stringify(value, null, 2))
 
 function argValue(flag) {
   const i = process.argv.indexOf(flag)
@@ -41,7 +29,9 @@ const COMMANDS = [
   'title-create',
   'title-delete',
   'title-unpublish',
+  'title-archive',
   'publish',
+  'api',
 ].join(' | ')
 
 async function main() {
@@ -79,7 +69,7 @@ async function main() {
   }
 
   if (cmd === 'download-report') {
-    const outArg = process.argv[3]
+    const outArg = process.argv[3]?.startsWith('--') ? undefined : process.argv[3]
     const startMonth = argValue('--from')
     const endMonth = argValue('--to')
     const outPath = path.resolve(
@@ -88,35 +78,21 @@ async function main() {
     await fs.mkdir(path.dirname(outPath), { recursive: true })
 
     const endpoint = startMonth || endMonth ? '/api/kdp/reports/download' : '/api/kdp/sync'
-    const res = await fetch(`${API_BASE}${endpoint}`, {
+    const res = await request(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
-      body: startMonth || endMonth ? JSON.stringify({ startMonth, endMonth }) : undefined,
+      body: startMonth || endMonth ? { startMonth, endMonth } : undefined,
+      timeoutMs: 60 * 60 * 1000,
     })
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}))
-      throw new Error(data.error || `HTTP ${res.status}`)
-    }
-    const buffer = Buffer.from(await res.arrayBuffer())
+    if (!res.ok) throw new Error(res.json().error || `HTTP ${res.status}`)
+    const { buffer } = res
     await fs.writeFile(outPath, buffer)
     console.log(`Saved ${buffer.length} bytes → ${outPath}`)
     return
   }
 
   if (cmd === 'sync-metadata') {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 60 * 60 * 1000)
-    try {
-      const res = await fetch(`${API_BASE}/api/kdp/metadata/sync`, withAuth({
-        method: 'POST',
-        signal: controller.signal,
-      }))
-      const data = await res.json()
-      if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { code: data.code ?? 'unknown', status: res.status })
-      console.log(JSON.stringify({ syncedAt: data.syncedAt, count: data.count, stats: data.stats }, null, 2))
-    } finally {
-      clearTimeout(timeout)
-    }
+    const data = await api('/api/kdp/metadata/sync', { method: 'POST', timeoutMs: 60 * 60 * 1000 })
+    print({ syncedAt: data.syncedAt, count: data.count, stats: data.stats })
     return
   }
 
@@ -127,7 +103,7 @@ async function main() {
       console.error('Usage: sync-book TITLE_ID FORMAT')
       process.exit(1)
     }
-    const data = await api(`/api/kdp/metadata/sync/${titleId}/${format}`, { method: 'POST' })
+    const data = await api(`/api/kdp/metadata/sync/${titleId}/${format}`, { method: 'POST', timeoutMs: PUBLISH_TIMEOUT_MS })
     console.log(JSON.stringify(data.book, null, 2))
     return
   }
@@ -151,85 +127,55 @@ async function main() {
   if (cmd === 'title-create') {
     const format = process.argv[3]
     if (!format) {
-      console.error('Usage: title-create FORMAT')
+      console.error('Usage: title-create FORMAT [--live]')
       process.exit(1)
     }
-    console.log(
-      JSON.stringify(
-        await api('/api/kdp/titles/create', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
-          body: JSON.stringify({ format }),
-        }),
-        null,
-        2,
-      ),
-    )
+    const dryRun = !process.argv.includes('--live')
+    print(await api('/api/kdp/titles/create', { method: 'POST', body: { format, dryRun }, timeoutMs: PUBLISH_TIMEOUT_MS }))
+    if (dryRun) console.error('Dry run: no title was created. Add --live to create one.')
     return
   }
 
-  if (cmd === 'title-delete') {
-    const titleId = process.argv[3]
-    const format = process.argv[4]
+  // Without an approval these print a code and change nothing. After
+  // "npm run approve -- CODE" the same command goes through once.
+  const titleAction = /^title-(delete|unpublish|archive)$/.exec(cmd)?.[1]
+  if (titleAction) {
+    const [titleId, format] = process.argv.slice(3)
     if (!titleId || !format) {
-      console.error('Usage: title-delete TITLE_ID FORMAT --approval TOKEN')
-      console.error('Mint a token with: npm run approve -- delete TITLE_ID FORMAT')
+      console.error(`Usage: ${cmd} TITLE_ID FORMAT`)
       process.exit(1)
     }
-    console.log(
-      JSON.stringify(
-        await api('/api/kdp/titles/delete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
-          body: JSON.stringify({ titleId, format, approval: argValue('--approval') }),
-        }),
-        null,
-        2,
-      ),
-    )
-    return
-  }
-
-  if (cmd === 'title-unpublish') {
-    const titleId = process.argv[3]
-    const format = process.argv[4]
-    if (!titleId || !format) {
-      console.error('Usage: title-unpublish TITLE_ID FORMAT --approval TOKEN')
-      console.error('Mint a token with: npm run approve -- unpublish TITLE_ID FORMAT')
-      process.exit(1)
-    }
-    console.log(
-      JSON.stringify(
-        await api('/api/kdp/titles/unpublish', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
-          body: JSON.stringify({ titleId, format, approval: argValue('--approval') }),
-        }),
-        null,
-        2,
-      ),
-    )
+    const result = await api(`/api/kdp/titles/${titleAction}`, {
+      method: 'POST', body: { titleId, format }, timeoutMs: PUBLISH_TIMEOUT_MS,
+    })
+    print(result)
+    if (!result.success) process.exitCode = 1
     return
   }
 
   if (cmd === 'publish') {
     const file = process.argv[3]
-    if (!file) {
-      console.error('Usage: publish spec.json')
+    if (!file || file.startsWith('--')) {
+      console.error('Usage: publish spec.json [--live]')
       process.exit(1)
     }
     const spec = JSON.parse(await fs.readFile(path.resolve(file), 'utf8'))
-    console.log(
-      JSON.stringify(
-        await api('/api/kdp/publish', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
-          body: JSON.stringify(spec),
-        }),
-        null,
-        2,
-      ),
-    )
+    const dryRun = !process.argv.includes('--live')
+    print(await api('/api/kdp/publish', { method: 'POST', body: { ...spec, dryRun }, timeoutMs: PUBLISH_TIMEOUT_MS }))
+    return
+  }
+
+  // Any endpoint, without putting the token on a curl command line where other
+  // local users can read it. Body: JSON text, a file name, or "-" for stdin.
+  if (cmd === 'api') {
+    const [method, pathname, input] = process.argv.slice(3)
+    if (!/^(GET|POST|DELETE)$/.test(method ?? '') || !pathname?.startsWith('/api/')) {
+      console.error('Usage: npm run api -- GET|POST|DELETE /api/kdp/... [JSON | file.json | -]')
+      process.exit(1)
+    }
+    const text = input === undefined || input.trimStart().startsWith('{')
+      ? input : await fs.readFile(input === '-' ? 0 : path.resolve(input), 'utf8')
+    print(await api(pathname, { method, body: text === undefined ? undefined : JSON.parse(text), timeoutMs: PUBLISH_TIMEOUT_MS }))
     return
   }
 
@@ -238,6 +184,6 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error(JSON.stringify({ code: e.code ?? 'unknown', error: e instanceof Error ? e.message : String(e) }))
+  console.error(JSON.stringify({ code: e.code ?? 'unknown', error: e instanceof Error ? e.message : String(e), remedy: e.remedy }))
   process.exit(1)
 })
