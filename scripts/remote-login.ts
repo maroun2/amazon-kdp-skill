@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { interactiveLogin } from '../server/src/login.js'
 import { authenticatedDashboard, checkServiceSession, serviceFromArgs } from '../server/src/serviceSession.js'
 import { pageAuthState } from '../server/src/authState.js'
-import { KdpChallengeError, KdpUnverifiedError } from '../server/src/kdpClient.js'
+import { KdpChallengeError, KdpProbeError, KdpUnverifiedError } from '../server/src/kdpClient.js'
 import { decideRemoteResult, keepPublishedDesktop } from '../server/src/remoteHandoff.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -33,7 +33,13 @@ async function worker() {
           if (await fs.access(path.join(controlDir!, 'published')).then(()=>true,()=>false)) { return }
           if (await pageAuthState(page) === 'clear') {
             await state({status:'verifying'})
-            if (await authenticatedDashboard(page, service)) return
+            const proven = await authenticatedDashboard(page, service).catch(error => {
+              if (error instanceof KdpProbeError) return null
+              throw error
+            })
+            if (proven) return
+            // No answer from Amazon is not a reason to call the person: stay in verifying.
+            if (proven === null) { await pause(1000); continue }
             // Clear of sign-in forms but still unproven (account chooser, marketplace
             // picker, unusual prompt): the person must act, so keep the handoff open.
             await state({status:'input_needed'})

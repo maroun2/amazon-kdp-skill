@@ -14,9 +14,9 @@ const { resolveChromiumExecutablePath } = await import('../server/src/browserLau
 const { withRefreshedState } = await import('../server/src/savedBrowser.js')
 const { kdpGoto } = await import('../server/src/kdpHttp.js')
 const { settleAuth, pageAuthState } = await import('../server/src/authState.js')
-const { authenticatedDashboard, parseService, serviceFromArgs, serviceUrl } = await import('../server/src/serviceSession.js')
+const { adsAccountEntities, authenticatedDashboard, verifyServicePage, parseService, serviceFromArgs, serviceUrl } = await import('../server/src/serviceSession.js')
 const { decideRemoteResult, keepPublishedDesktop } = await import('../server/src/remoteHandoff.js')
-const { KdpAuthError, KdpChallengeError, KdpClientError, KdpUnverifiedError } = await import('../server/src/kdpClient.js')
+const { KdpAuthError, KdpChallengeError, KdpClientError, KdpProbeError, KdpUnverifiedError } = await import('../server/src/kdpClient.js')
 const { sessionFilePath, withSessionOperation } = await import('../server/src/session.js')
 let browser: Browser
 let origin: string
@@ -178,6 +178,47 @@ test('Ads account switcher API proves sign-in; empty or non-JSON answers do not'
     answer={type:'application/json', body:JSON.stringify({accounts:[{entityId:'ENTITYFIXTURE123'}]})}
     assert.equal(await authenticatedDashboard(p,'ads'),false, 'public landing path never counts')
   } finally { await c.close() }
+})
+
+test('Ads probe without an answer is limited in time and is never a request to sign in', async () => {
+  const c=await browser.newContext()
+  const p=await c.newPage()
+  let mode='stall'
+  await p.route('**/*',route=>{
+    if (!route.request().url().includes('/trim/accountswitcher-init')) return route.fulfill({body:'<h1>Campaigns</h1>',contentType:'text/html'})
+    if (mode==='stall') return // never answered
+    if (mode==='abort') return route.abort('connectionreset')
+    if (mode==='503') return route.fulfill({status:503,body:'busy',contentType:'text/html'})
+    if (mode==='broken') return route.fulfill({body:'{"accounts":[',contentType:'application/json'})
+    return route.fulfill({status:403,body:'{}',contentType:'application/json'})
+  })
+  try {
+    await p.goto('https://advertising.amazon.com/campaign-manager/all-campaigns')
+    const started=Date.now()
+    await assert.rejects(adsAccountEntities(p,300),KdpProbeError)
+    assert.ok(Date.now()-started<2000,'the probe has a time limit')
+    for (mode of ['abort','503','broken']) {
+      await assert.rejects(authenticatedDashboard(p,'ads',300),(e:unknown)=>e instanceof KdpProbeError && !(e instanceof KdpUnverifiedError) && e.code==='probe_failed',mode)
+    }
+    // Whole verification: a probe that keeps failing ends as probe_failed, a real "no" as input_needed.
+    mode='stall'
+    await assert.rejects(verifyServicePage(p,'ads',1500),KdpProbeError)
+    mode='denied'
+    assert.deepEqual(await adsAccountEntities(p,300),[])
+    await assert.rejects(verifyServicePage(p,'ads',1500),KdpUnverifiedError)
+    // The page itself may still prove the account while the API is down.
+    mode='503'
+    await p.goto('https://advertising.amazon.com/campaign-manager/all-campaigns?entityId=ENTITYFIXTURE123')
+    await p.setContent('<button data-testid="account-switcher">Fixture account</button>')
+    assert.equal(await authenticatedDashboard(p,'ads',300),true)
+  } finally { await c.close() }
+})
+
+test('a page too stuck to run the probe still ends in time', async () => {
+  const stuck={url:()=>'https://advertising.amazon.com/cm/campaigns',evaluate:()=>new Promise(()=>{})} as unknown as Page
+  const started=Date.now()
+  await assert.rejects(adsAccountEntities(stuck,100),KdpProbeError)
+  assert.ok(Date.now()-started<2500)
 })
 
 test('unverified service page is a handoff case, not a hard error', () => {
