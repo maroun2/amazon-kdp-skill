@@ -127,5 +127,5 @@ Without it, a book that has no ISBN keeps none.
 npm run publish:book -- spec.json          # dry-run
 npm run title:create -- paperback --live   # create an empty draft
 npm run title:delete -- TITLE_ID paperback # refused until approved; also title:unpublish, title:archive
-npm run approve-proof -- TITLE_ID paperback # approve the print proof, needs approval
+npm run approve-proof -- TITLE_ID paperback INTERIOR.pdf COVER.pdf # uploads both again, then approves the proof; needs approval
 ```

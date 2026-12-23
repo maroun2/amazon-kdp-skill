@@ -173,6 +173,17 @@ describe('Kindle commands', { concurrency: 3 }, () => {
     assert.ok(prices.every((price) => price === '5.22'), `sent ${prices}`)
   })
 
+  test('kindle:publish: a price that changes during the click never leaves the browser', async () => {
+    const spec = { titleId: KINDLE, drm: true, pricing: pricing('5.44') }
+    const setup = publishPages('5.44')
+    const page = setup.pages['/pricing'] as string | (() => string)
+    setup.pages['/pricing'] = () => `${typeof page === 'string' ? page : page()}<script>
+      addEventListener('mousedown', () => { document.querySelector('[name*="[US][price"]').value = '19.99' }, true)</script>`
+    const live = await approvedRun(kindlePublish, spec, setup)
+    assert.deepEqual(live.writes, [])
+    assert.match(live.error?.message ?? '', /prices\.US 19\.99, approved is 5\.44/)
+  })
+
   test('kindle:publish: no change on the Bookshelf is an unknown outcome', async () => {
     const spec = { titleId: KINDLE, drm: true, pricing: pricing('5.33') }
     assertUnknown(await approvedRun(kindlePublish, spec, publishPages('5.33', { stuck: true })), ['publish'])

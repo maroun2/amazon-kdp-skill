@@ -34,7 +34,11 @@ npm run title:delete -- TITLE_ID paperback   # the same command now goes through
 - What is approved must already be saved. So a live run first saves what differs, then asks. For a
   print book with new files that makes up to three live runs: save the files and ask for the proof,
   save the price and ask for publishing, publish.
-- A proof can only be approved for files that this tool uploaded, because only their content is known.
+- A proof can only be approved for files that this tool uploaded in the same run. KDP shows the name of a
+  file and nothing about its content, which the approval calls "not verified". So the run that has the
+  approval uploads both files again, checks that they are the approved ones, and then approves the proof.
+- The requests that follow the click are compared with the approval too. One that names another title,
+  format, action or price is stopped before it leaves the browser ([details](WRITE-PATHS.md#what-the-click-sends)).
 
 **What this buys:** a mistaken, repeated or altered command cannot change a live book, and an
 approval cannot drift to another book or price.
@@ -46,6 +50,9 @@ run `npm run approve`, or write the approvals file itself.
 (mode 0600), and hold only valid records whose values match their fingerprint. Otherwise every
 command that needs it stops with `approvals_invalid`. The file is left as it is, so you can look at
 it. Remove it afterwards and ask for the approvals again.
+
+The same goes for its directory: if other users can write to it, every command stops and says so,
+because they could replace any file in it. Older versions repaired the mode silently.
 
 ## When the result is not known
 
@@ -64,15 +71,16 @@ Nothing is filled in that was not asked for: no free ISBN, no ink type, no answe
 AI-generated content. If the page has no field for a wanted setting, the run stops before saving.
 
 An uploaded file gets the start of its hash added to its name (`book-1a2b3c4d5e6f.pdf`). KDP shows only
-the name, and this way the name says which version it is.
+the name, and this way the name says which version it is. A file that is sent again also gets a random ending
+(`book-1a2b3c4d5e6f-r7a8b9c.pdf`), so that the name shows whether the new upload arrived.
 
 ## Dry runs
 
 Everything is a dry run unless the caller says otherwise: `--live` on the command line (`--confirm`
 for the commands in [COMMANDS.md](COMMANDS.md)), or exactly
 `"dryRun": false` in a request. A dry run gets a browser that cannot write. Every request other
-than GET, HEAD and OPTIONS is aborted, except Amazon sign-in, its bot check and two read-only
-requests of the Ads form. Save buttons and
+than GET, HEAD and OPTIONS is aborted, except a sign-in to exactly `https://www.amazon.com/ap/signin` and
+two read-only requests of the Ads form. Save buttons and
 uploads are refused. A dry run of `create` opens no browser at all.
 
 `upload:print-content` is the one exception to the default: it uploads unless `--dry-run` is given.

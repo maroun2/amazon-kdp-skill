@@ -1,6 +1,7 @@
 /** Small page helpers shared by the Amazon commands. */
 import type { Page } from 'playwright'
 import { kdpGoto } from '../../server/src/kdpHttp.js'
+import { leavePage } from '../../server/src/writeGate.js'
 import { assertSignedIn, CmdError } from './command.js'
 
 export const bodyText = async (page: Page): Promise<string> =>
@@ -8,7 +9,7 @@ export const bodyText = async (page: Page): Promise<string> =>
 
 /** Throttled navigation that fails as auth_required on a sign-in page. */
 export async function open(page: Page, url: string): Promise<void> {
-  await kdpGoto(page, url, { waitUntil: 'domcontentloaded', timeout: 120_000 })
+  await leavePage(page, () => kdpGoto(page, url, { waitUntil: 'domcontentloaded', timeout: 120_000 }))
   await assertSignedIn(page)
 }
 

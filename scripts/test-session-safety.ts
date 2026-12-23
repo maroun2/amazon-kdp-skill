@@ -70,6 +70,38 @@ test('lock excludes separate process and releases after child crash', async () =
   await withPrivateLock(lock,async()=>{})
 })
 
+test('lock holds the file that was checked, not whatever its name leads to later', async () => {
+  const lock = path.join(dir, 'swapped.lock')
+  const target = path.join(dir, 'other-file')
+  const bin = path.join(dir, 'bin')
+  await fs.writeFile(target, '')
+  await fs.mkdir(bin)
+  const real = (await import('../server/src/privateState.js')).resolveSystemCommand
+  // The name is replaced by a link between the check of the file and the lock.
+  await fs.writeFile(path.join(bin, 'flock'), `#!/bin/sh\nrm -f '${lock}'\nln -s '${target}' '${lock}'\nexec '${await real('flock')}' "$@"\n`, { mode: 0o755 })
+  const before = process.env.PATH
+  process.env.PATH = `${bin}${path.delimiter}${before}`
+  let ran = false
+  try { await assert.rejects(withPrivateLock(lock, async () => { ran = true }), /was replaced/) } finally { process.env.PATH = before }
+  assert.equal(ran, false)
+})
+
+test('a state directory that others can write to is refused, and not repaired silently', async () => {
+  const open = path.join(dir, 'open')
+  await fs.mkdir(open)
+  for (const mode of [0o777, 0o770, 0o722]) {
+    await fs.chmod(open, mode)
+    let ran = false
+    await assert.rejects(withPrivateLock(path.join(open, 'a.lock'), async () => { ran = true }), /Other users can write/)
+    await assert.rejects(atomicPrivateJson(path.join(open, 'a.json'), {}), /Other users can write/)
+    assert.equal(ran, false)
+    await fs.chmod(dir, mode)
+    try { await assert.rejects(withSessionOperation(async () => { ran = true }), /Other users can write/) } finally { await fs.chmod(dir, 0o700) }
+    assert.equal(ran, false)
+  }
+  assert.deepEqual(await fs.readdir(open), [])
+})
+
 test('rolling hour blocks 21st upload, frees exact boundary, rejects clock rollback', () => {
   const now = 2*UPLOAD_WINDOW_MS
   const full = Array.from({length:20},(_,i)=>now-1000+i)
@@ -85,10 +117,10 @@ test('failed transfer counts, ledger survives restarts, corrupt ledger blocks', 
   const input = {page:()=>({context:()=>context,url:()=>'https://kdp.amazon.com/en_US/title-setup/paperback/TESTTITLE001/content'}),setInputFiles: async () => { throw new Error('uncertain transfer') }} as unknown as Locator
   const file = path.join(dir,'fixture.pdf')
   await fs.writeFile(file,'fixture')
-  await assert.rejects(uploadFile(input,file,'interior','TESTTITLE001','paperback'),{code:'write_blocked'})
+  await assert.rejects(uploadFile(input,file,'interior','TESTTITLE001','paperback',''),{code:'write_blocked'})
   await assert.rejects(fs.access(path.join(dir,'uploads.json')),{code:'ENOENT'},'a refused upload reserves nothing')
   await installWriteGate(context,'draft')
-  await assert.rejects(uploadFile(input,file,'interior','TESTTITLE001','paperback'),/uncertain transfer/)
+  await assert.rejects(uploadFile(input,file,'interior','TESTTITLE001','paperback',''),/uncertain transfer/)
   assert.equal(JSON.parse(await fs.readFile(path.join(dir,'uploads.json'),'utf8')).length,1)
   for (let i=1;i<20;i++) await reserveUpload()
   await assert.rejects(reserveUpload(),UploadLimitError)

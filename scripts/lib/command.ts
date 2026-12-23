@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url'
 import type { BrowserContext, Locator, Page, Request } from 'playwright'
 import { withSavedBrowser } from '../../server/src/savedBrowser.js'
 import { type ApprovalIntent, ApprovalRequiredError, requestApproval } from '../../server/src/approvals.js'
-import { type ApprovedRun, approveRun, blockedWrites, type GateOptions, OutcomeUnknownError, runIntent } from '../../server/src/writeGate.js'
+import { type ApprovedRun, approveRun, blockedWrites, type Checked, type GateOptions, OutcomeUnknownError, runIntent } from '../../server/src/writeGate.js'
 import { launchKdpBrowser } from '../../server/src/browserLaunch.js'
 import type { AmazonService } from '../../server/src/serviceSession.js'
 import { KdpAuthError } from '../../server/src/kdpClient.js'
@@ -125,7 +125,7 @@ export type Ctx<S> = {
 
 export type CommitOptions = { once?: string; byMouse?: boolean
   /** Last look directly before the click. Throw to stop. */
-  precheck?: () => Promise<void> }
+  precheck?: () => Promise<Checked | void> }
 
 export type CommandDef<S> = {
   name: string

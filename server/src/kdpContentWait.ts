@@ -8,7 +8,7 @@ import { fetchPrintSetupContent } from './kdpPrintContent.js'
 import { isPricingPageReady } from './kdpPricingUpdate.js'
 import { clickKdpActionButton, dismissKdpOverlays } from './kdpUiHelpers.js'
 import { setupTargetFromUrl } from './kdpWizard.js'
-import type { FileIdentity } from './uploadLedger.js'
+import { type FileIdentity, plainFileName, uploadOfRun } from './uploadLedger.js'
 import { pressIrreversible, proveOutcome, requireDraftAccess } from './writeGate.js'
 
 export type ContentFileStatus = {
@@ -59,7 +59,7 @@ export function isSuccess(status: string): boolean {
   return /^success$/i.test(status.trim())
 }
 
-function isFailed(status: string): boolean {
+export function isFailed(status: string): boolean {
   return /fail|error|reject/i.test(status.trim())
 }
 
@@ -120,16 +120,21 @@ export async function waitForContentFileStatus(
 
 const APPROVE_LABEL = /^approve\b/i
 
-/** What a print-proof approval covers: the two files the proof was made from. */
+/**
+ * What a print-proof approval covers: the two files the proof was made from. KDP shows
+ * their names but no hash or revision, so the approval says that their content on KDP is
+ * not verified. approvePrintProof() therefore wants both sent in the same run.
+ */
 export function proofIntent(
   titleId: string,
   format: KdpBookFormat,
   files: { interior: FileIdentity | null; cover: FileIdentity | null },
 ): ApprovalIntent {
-  return { action: 'approve-proof', titleId, format, values: { interior: files.interior, cover: files.cover } }
+  const shown = (file: FileIdentity | null) => file && { file: plainFileName(file.file), sha256: file.sha256, contentOnKdp: 'not verified' }
+  return { action: 'approve-proof', titleId, format, values: { interior: shown(files.interior), cover: shown(files.cover) } }
 }
 
-async function readProofIntent(page: Page, titleId: string, format: KdpBookFormat): Promise<ApprovalIntent> {
+export async function readProofIntent(page: Page, titleId: string, format: KdpBookFormat): Promise<ApprovalIntent> {
   const saved = await readSavedContentStatus(page, titleId, format)
   const files = {
     interior: await identifyShownFile(titleId, format, 'interior', saved.interiorFileName),
@@ -144,6 +149,22 @@ async function readProofIntent(page: Page, titleId: string, format: KdpBookForma
     }
   }
   return proofIntent(titleId, format, files)
+}
+
+/** Kinds of file for which KDP does not show the name of an upload of this run. */
+export async function filesNotFromThisRun(page: Page, titleId: string, format: KdpBookFormat): Promise<Array<'interior' | 'cover'>> {
+  const saved = await readSavedContentStatus(page, titleId, format)
+  const shown = { interior: saved.interiorFileName, cover: saved.coverFileName }
+  return (['cover', 'interior'] as const).filter((kind) => !shown[kind] || uploadOfRun(page.context(), titleId, format, kind)?.file !== shown[kind])
+}
+
+async function requireFilesOfThisRun(page: Page, titleId: string, format: KdpBookFormat): Promise<void> {
+  const missing = await filesNotFromThisRun(page, titleId, format)
+  if (missing.length === 0) return
+  throw new KdpClientError(
+    `Print proof not approved: ${missing.join(' and ')} not uploaded in this run. KDP shows only file names, so nothing tells whether the content is ` +
+      'still the approved one. Run publish:book or approve-proof with both files: it sends them again and then approves the proof.',
+  )
 }
 
 /** KDP unlocks pricing when the print proof is approved. */
@@ -168,7 +189,8 @@ async function requirePreviewerOf(page: Page, titleId: string): Promise<void> {
 /**
  * Launch KDP's previewer from the open content page and approve the print proof.
  * Needs an approve-proof approval for the files KDP has stored; without one this
- * throws ApprovalRequiredError before the previewer is opened. Returns only when
+ * throws ApprovalRequiredError before the previewer is opened. Needs both files to be
+ * uploads of this run, because KDP does not show what is in a file. Returns only when
  * a fresh page proves the approval: pricing was locked before and is open now.
  */
 export async function approvePrintProof(page: Page): Promise<void> {
@@ -180,6 +202,7 @@ export async function approvePrintProof(page: Page): Promise<void> {
   const { titleId, format } = target
   const intent = await readProofIntent(page, titleId, format)
   await peekApproval(intent)
+  await requireFilesOfThisRun(page, titleId, format)
   const openBefore = await isPricingOpen(page, titleId, format)
 
   await page.setViewportSize({ width: 1920, height: 1080 })
@@ -201,7 +224,9 @@ export async function approvePrintProof(page: Page): Promise<void> {
       if (canonicalJson(await readProofIntent(page, titleId, format)) !== canonicalJson(intent)) {
         throw new KdpClientError('Print proof not approved: the files of the book changed meanwhile.')
       }
+      await requireFilesOfThisRun(page, titleId, format)
       await requirePreviewerOf(page, titleId)
+      return { targetSeen: true }
     },
   })
 
@@ -214,5 +239,5 @@ export async function approvePrintProof(page: Page): Promise<void> {
       if (look === 3) throw new Error('pricing is still locked')
       await page.waitForTimeout(10_000)
     }
-  })
+  }, page)
 }

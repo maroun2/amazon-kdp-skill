@@ -141,6 +141,16 @@
         }
       },
       target: targetOf,
+      /** The dialog around a confirm button; only the button when there is none. */
+      dialogOf: (el) => {
+        const box = chainOf(el).find((node) => node.matches(DIALOG)) || inspect(el).root
+        const all = [box, ...box.querySelectorAll('*')]
+        return {
+          text: norm(box.innerText),
+          labels: all.filter((node) => node.matches('h1, h2, h3, h4, h5, h6, [role=heading], .a-popover-header, button, [role=button], .a-button-text')).map((node) => norm(node.textContent)),
+          marks: all.flatMap((node) => [...node.attributes].map((mark) => mark.value)),
+        }
+      },
       sameControl: (a, b) => inspect(a).root === inspect(b).root,
       arm: (el) => { attach(); armed = inspect(el).root },
       disarm: () => { armed = null },

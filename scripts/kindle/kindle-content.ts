@@ -104,7 +104,7 @@ export const command: CommandDef<KindleSpec> = {
     if (dryRun) return { titleId: spec.titleId, warnings, before, filled, wouldUpload: [spec.manuscript, spec.cover].filter(Boolean), wouldClick: 'Save as Draft' }
 
     const upload = async (kind: 'interior' | 'cover', file: string, approved: FileIdentity) => {
-      const sent = await uploadFile(page.locator(`#data-assets-${kind}-file-upload-AjaxInput`), file, kind, spec.titleId, 'kindle')
+      const sent = await uploadFile(page.locator(`#data-assets-${kind}-file-upload-AjaxInput`), file, kind, spec.titleId, 'kindle', '')
       if (sent.sha256 !== approved.sha256) throw new CmdError('file_changed', `${file} changed after it was approved; the page was not saved.`)
     }
     const uploads: Record<string, string> = {}

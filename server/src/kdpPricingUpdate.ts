@@ -14,7 +14,7 @@ import {
 } from './metadataStore.js'
 import { dismissKdpOverlays, saveDraft } from './kdpUiHelpers.js'
 import { collectPageErrors, setupTargetFromUrl } from './kdpWizard.js'
-import { expectSame, proveOutcome } from './writeGate.js'
+import { expectSame, proveOutcome, settlePage } from './writeGate.js'
 
 const PARSE_PRICING_FN = fs.readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), '../browser/parseBookPricing.js'),
@@ -290,6 +290,7 @@ export async function updateBookPricingOnPage(
   }
 
   await dismissKdpOverlays(page)
+  await settlePage(page)
   const wrong = [...await pricingMismatches(page, changes), ...await collectPageErrors(page)]
   if (wrong.length > 0) throw new KdpClientError(`Nothing was saved, because the form does not hold the wanted pricing: ${wrong.join('; ')}`)
 

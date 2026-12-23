@@ -12,6 +12,7 @@ import type { Page } from 'playwright'
 import { NOT_CHECKED, onFreshPage, identifyShownFile, readSavedDraft } from '../../server/src/bookState.js'
 import { changedValues, waitForPublished } from '../../server/src/kdpPublish.js'
 import { identifyFile } from '../../server/src/uploadLedger.js'
+import { settlePage } from '../../server/src/writeGate.js'
 import { type CommandDef, CmdError, runCommand, startedAs } from '../lib/command.js'
 import { onceStatus } from '../lib/once.js'
 import { DRM_WARNING, openSetup, pricingDiff, readBookshelfRow, readContent, readPricing, validateKindle, type KindleSpec } from './kindle-lib.js'
@@ -23,7 +24,8 @@ import { DRM_WARNING, openSetup, pricingDiff, readBookshelfRow, readContent, rea
 async function readKindleDraft(page: Page, titleId: string) {
   const draft = await readSavedDraft(page, titleId, 'kindle')
   const content = await onFreshPage(page, async fresh => { await openSetup(fresh, titleId, 'content'); return readContent(fresh) })
-  const pricing = await readPricing(page)
+  // First, so that a price which this page corrects or saves by itself is what is read.
+  await settlePage(page)
   return {
     ...draft,
     content: {
@@ -31,13 +33,15 @@ async function readKindleDraft(page: Page, titleId: string) {
       ...(content.manuscriptFile ? { interior: await identifyShownFile(titleId, 'kindle', 'interior', content.manuscriptFile) } : {}),
       coverShown: content.cover || NOT_CHECKED, drm: content.drm, aiContent: content.ai,
     },
-    pricing: {
-      royalty: pricing.royalty ?? NOT_CHECKED, marketplace: pricing.marketplace ?? NOT_CHECKED, kdpSelect: pricing.kdpSelect ?? NOT_CHECKED,
-      territories: pricing.territoriesAll ? 'worldwide' : NOT_CHECKED,
-      prices: Object.fromEntries(pricing.rows.map(r => [r.market, r.price || NOT_CHECKED])),
-    },
+    pricing: pricingValues(await readPricing(page)),
   }
 }
+
+const pricingValues = (pricing: Awaited<ReturnType<typeof readPricing>>) => ({
+  royalty: pricing.royalty ?? NOT_CHECKED, marketplace: pricing.marketplace ?? NOT_CHECKED, kdpSelect: pricing.kdpSelect ?? NOT_CHECKED,
+  territories: pricing.territoriesAll ? 'worldwide' : NOT_CHECKED,
+  prices: Object.fromEntries(pricing.rows.map(r => [r.market, r.price || NOT_CHECKED])),
+})
 
 export const command: CommandDef<KindleSpec> = {
   name: 'kindle:publish', kind: 'write', browser: 'session', service: 'reports',
@@ -94,6 +98,9 @@ export const command: CommandDef<KindleSpec> = {
       precheck: async () => {
         const changed = changedValues(draft, await readKindleDraft(page, spec.titleId))
         if (changed.length) throw new CmdError('draft_changed', `Not published: the draft changed since it was read (${changed.join(', ')}).`)
+        // What a fresh page does not show is not saved, so the request itself has to carry it.
+        const saved = await onFreshPage(page, async fresh => { await openSetup(fresh, spec.titleId, 'pricing'); return pricingValues(await readPricing(fresh)) })
+        return { mustCarry: changedValues(saved, draft.pricing) }
       },
     })
     await page.waitForTimeout(20_000)

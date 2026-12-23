@@ -15,7 +15,7 @@ const { setupPageUrl } = await import('../server/src/kdpMetadata.js')
 const { archiveTitleOnPage, deleteTitleOnPage, unpublishTitleOnPage } = await import('../server/src/kdpTitleActions.js')
 const { publishBookOnPage, publishOnPage, readPublishIntent } = await import('../server/src/kdpPublish.js')
 const { approvePrintProof, proofIntent } = await import('../server/src/kdpContentWait.js')
-const { completePrintContentOnPage } = await import('../server/src/kdpContentUpdate.js')
+const { completePrintContentOnPage, uploadBookContentOnPage } = await import('../server/src/kdpContentUpdate.js')
 const { openPricingPageWithRetry } = await import('../server/src/kdpPricingUpdate.js')
 const { pressIrreversible } = await import('../server/src/writeGate.js')
 const { identifyFile, recordUploadedFile } = await import('../server/src/uploadLedger.js')
@@ -37,10 +37,6 @@ async function publishIntentOf({ page }: Fixture): Promise<Intent> {
 after(closeAll)
 
 // What was uploaded for which book. Written first: the ledger takes one writer at a time.
-const file = (sha256: string) => ({ file: 'book.pdf', sha256 })
-const cover = { file: 'cover.pdf', sha256: 'c'.repeat(64) }
-await recordUploadedFile(TITLE, 'paperback', 'interior', file('new'))
-await recordUploadedFile(TITLE, 'paperback', 'cover', cover)
 const id = 'PROOFTITLE04'
 const files = { interiorPath: path.join(sessionDir, 'book.pdf'), coverPath: path.join(sessionDir, 'cover.pdf') }
 const names: string[] = []
@@ -163,14 +159,23 @@ describe('approvals at the click', { concurrency: 4 }, () => {
   })
 
   test('print proof: refused without approval, or for another version of the file; once with it', async () => {
-    await approve(proofIntent(TITLE, 'paperback', { interior: file('old'), cover }))
-    await withBook({ pricingOpen: false }, async ({ page, writes }) => {
-      await page.goto(setupPageUrl('paperback', TITLE, 'content'))
-      await assert.rejects(approvePrintProof(page), needsApproval)
-      assert.deepEqual(writes(), [])
-      await approve(proofIntent(TITLE, 'paperback', { interior: file('new'), cover }))
-      await approvePrintProof(page)
-      assert.deepEqual(writes(), ['approve-proof'])
+    await withBook({ pricingOpen: false }, async (f) => {
+      const { page, writes } = f
+      const sent = []
+      for (const [kind, source] of [['interior', files.interiorPath], ['cover', files.coverPath]] as const) {
+        await uploadBookContentOnPage(page, TITLE, 'paperback', kind, source, { dryRun: false })
+        sent.push(await identifyFile(source))
+      }
+      const before = writes().length
+      const [interior, cover] = sent
+      await approve(proofIntent(TITLE, 'paperback', { interior: { ...interior, sha256: 'old' }, cover }))
+      const go = async () => { await page.goto(setupPageUrl('paperback', TITLE, 'content')); await approvePrintProof(page) }
+      await assert.rejects(go(), needsApproval)
+      assert.equal(writes().length, before)
+      await approve(proofIntent(TITLE, 'paperback', { interior, cover }))
+      await go()
+      assert.deepEqual(writes().slice(before), ['approve-proof'])
+      await assert.rejects(go(), needsApproval)
     })
   })
 

@@ -30,8 +30,8 @@ const onlyPublish = (e: unknown) => e instanceof gate.DraftSaveUnavailableError
 const pricingUrl = setupPageUrl('paperback', TITLE, 'pricing')
 const simple = (action: Intent['action'], titleId = TITLE): Intent => ({ action, titleId, format: 'paperback', values: {} })
 
-async function on(access: 'read' | 'draft' | null, pages: Parameters<typeof openFixture>[1], fn: (f: Fixture) => Promise<void>) {
-  const f = await openFixture(access, pages)
+async function on(access: 'read' | 'draft' | null, pages: Parameters<typeof openFixture>[1], fn: (f: Fixture) => Promise<void>, options?: Parameters<typeof openFixture>[2]) {
+  const f = await openFixture(access, pages, options)
   try { await fn(f) } finally { await f.close() }
 }
 
@@ -139,6 +139,55 @@ describe('dry runs cannot write', { concurrency: 4 }, () => {
       assert.deepEqual(f.writes(), [])
       assert.ok(gate.blockedWrites(context).filter((b) => b.kind === 'request').length >= 8)
     })
+  })
+
+  test('only the exact sign-in address may be posted to, not one that looks like it', async () => {
+    await on('read', { '/pricing': pricingPage(DRAFT) }, async ({ page, sent }) => {
+      await page.goto(pricingUrl)
+      const post = (url: string, method = 'POST') => page.evaluate(([u, m]) => fetch(u, { method: m, mode: 'no-cors', body: 'x' }).then(() => {}, () => {}), [url, method])
+      for (const url of ['https://www.amazon.evil/ap/signin', 'https://amazon.zip/ap/signin', 'https://kdp.amazon.com/ap/signin', 'https://www.amazon.com/ap/other',
+        'https://www.amazon.com/ap/signin/more', 'https://www.amazon.com:8443/ap/signin', 'http://www.amazon.com/ap/signin', 'https://x.awswaf.com/a/verify']) await post(url)
+      assert.deepEqual(sent.filter((r) => r.method !== 'GET'), [])
+      await page.evaluate(() => { const f = Object.assign(document.createElement('form'), { method: 'post', action: 'https://www.amazon.com/ap/signin' }); document.body.append(f); f.submit() })
+      await page.waitForURL(/amazon\.com\/ap\/signin/)
+      assert.deepEqual(sent.filter((r) => r.method !== 'GET').map((r) => r.path), ['/ap/signin'])
+    })
+  })
+
+  test('an allowed request is not sent on to another address, in any tab', async () => {
+    const http = await import('node:http')
+    const hits: string[] = []
+    const server = http.createServer((q, r) => { hits.push(`${q.method} ${q.url}`); r.end('x') })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    try {
+      for (const status of [307, 308]) {
+        await on('read', { '/pricing': pricingPage(DRAFT) }, async ({ page, context }) => {
+          for (const tab of [page, await context.newPage()]) {
+            await tab.goto(pricingUrl)
+            await tab.evaluate(() => { const f = Object.assign(document.createElement('form'), { method: 'post', action: 'https://www.amazon.com/ap/signin' }); document.body.append(f); f.submit() })
+            await new Promise((r) => setTimeout(r, 400))
+          }
+          // A window that the page opens itself.
+          const last = await context.newPage()
+          await last.goto(pricingUrl)
+          await last.evaluate(() => { const f = Object.assign(document.createElement('form'), { method: 'post', action: 'https://www.amazon.com/ap/signin', target: '_blank' }); document.body.append(f); f.submit() })
+          await new Promise((r) => setTimeout(r, 400))
+          assert.deepEqual(hits, [], String(status))
+          assert.equal(gate.blockedWrites(context).filter((b) => /redirect/.test(b.what)).length, 2)
+          assert.equal(gate.blockedWrites(context).length, 3, 'the window that the page opened sends nothing')
+        }, { redirectWrites: { status, to: `http://127.0.0.1:${port}/hop` } })
+      }
+    } finally { server.close() }
+  })
+
+  test('the request API sends no write, also not to the sign-in address', async () => {
+    for (const access of ['read', 'draft'] as const) {
+      await on(access, {}, async ({ page, writes }) => {
+        await assert.rejects(page.request.post('https://www.amazon.com/ap/signin'), blocked)
+        assert.deepEqual(writes(), [])
+      })
+    }
   })
 
   test('direct API writes are refused in draft mode too', async () => {
