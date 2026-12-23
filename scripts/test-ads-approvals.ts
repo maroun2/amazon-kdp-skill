@@ -75,6 +75,15 @@ function bidsSetup(start = '0.55', keeps = true, { extra = '', onEdit = '' } = {
   }
 }
 
+test('a bid or a budget that cannot be read is another amount, an empty one is none', async () => {
+  const { bindingOf, judge } = await import('../server/src/dispatchGuard.js')
+  const binding = bindingOf({ action: 'ads-launch', titleId: 'B0EXAMPLE1', format: 'ads', values: { entityId: ENTITY, defaultBidUsd: '0.61', dailyBudgetUsd: '1200.00' } }, 'Launch campaign')
+  const says = (body: unknown) => judge(binding, { method: () => 'POST', url: () => 'https://advertising.amazon.com/x', headers: () => ({ 'content-type': 'application/json' }), postData: () => JSON.stringify(body) },
+    { pageUrl: 'https://advertising.amazon.com/x', targetSeen: true, mustCarry: [] }).is
+  for (const good of [{ defaultBid: '$0.61', dailyBudget: '1,200.00' }, { bid: 0.61, budget: { amount: 1200, type: 'DAILY' } }, { bid: '', dailyBudget: '', budgetScope: 'CAMPAIGN' }]) assert.equal(says(good), 'approved', JSON.stringify(good))
+  for (const bad of ['9.990', '1e3', '-0.61', 'free', '1,299.00']) for (const key of ['defaultBid', 'dailyBudget']) assert.equal(says({ [key]: bad }), 'other', `${key} ${bad}`)
+})
+
 describe('Ads commands', { concurrency: 3 }, () => {
   test('ads:sp-auto-draft', async () => {
     await proves(adsDraft, campaign('draft one'), () => adsSetup('draft one'), ['ads-draft'], { other: campaign('draft one', { dailyBudget: '90.00' }), shows: /ads-draft B0EXAMPLE1 \(ads\)[\s\S]*dailyBudgetUsd: 12\.00/ })
@@ -145,11 +154,11 @@ describe('Ads commands', { concurrency: 3 }, () => {
       assert.deepEqual(live.writes, [])
     })
     test('a Save whose request names another ad group, campaign, account or bid never leaves the browser', async () => {
-      const wrong = [['adGroupId', OTHER_GROUP], ['campaignId', 'A0EXAMPLE000000000008'], ['entityId', 'ENTITYEXAMPLE2'], ['bid', '6.40']]
+      const wrong = [['adGroupId', OTHER_GROUP], ['campaignId', 'A0EXAMPLE000000000008'], ['entityId', 'ENTITYEXAMPLE2'], ['bid', '6.40'], ['bid', '1,299.00'], ['bid', '1e3']]
       await Promise.all(wrong.map(async ([name, value], i) => {
         const live = await approvedRun(adsBids, cells(`0.7${i}`), bidsSetup('0.55', true, { extra: `<input type="hidden" name="${name}" value="${value}">` }))
         assert.deepEqual(live.writes, [], name)
-        assert.match(live.error?.message ?? '', new RegExp(value.replace('.', '\\.')))
+        assert.match(live.error?.message ?? '', new RegExp(value.replace(',', '').replace('.', '\\.')))
       }))
     })
     test('another ad group that shows the new bid proves nothing', async () => {

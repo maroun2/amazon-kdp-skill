@@ -92,13 +92,12 @@ For the spec-driven commands:
   request that names the other form than the spec does counts as another ad group. If that stops a
   Save, look at the request in `blockedRequests` and use the form it names in the spec.
 - Bids and budgets are sent in dollars. An amount in another unit counts as another amount.
-- An A+ project page lists its applied products by ASIN below "Applied ASINs", next to their number. If it
-  shows only the number, or the number and the list differ, `aplus:submit` stops before its last click
-  (`applied_products`). Print books count too: their ASIN is the ISBN-10.
+- An A+ project page lists its applied products by ASIN in a table or list right after "Applied ASINs" and
+  their number. ASINs elsewhere on the page do not count. If it shows only the number, or the number and the
+  table differ, `aplus:submit` stops before its first click (`applied_products`), and later before its last. Print books count too: their ASIN is the ISBN-10.
   This also needs "Apply content" to be saved before the submit, so that the project, opened again, shows
   the product. Neither was seen on a live project. `aplus:preview` so far reads only a number there. If that is
-  all the page has, every live submit ends as `outcome_unknown` with the product applied and nothing
-  submitted. Look at a live project page before you rely on this command.
+  all the page has, every run stops with nothing clicked. Look at a live project page before you rely on this command.
 - An A+ request names its project, or its page does. Creating a draft has no id yet, so only a
   contradiction stops it. The same goes for a new ad campaign, which is compared by ASIN, account, bid and budget.
 

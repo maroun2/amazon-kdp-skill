@@ -155,7 +155,7 @@ const amount = (text: string): string => {
 const unreadable = ({ key, value }: Field): boolean => {
   if (!value || amount(value)) return false
   const name = lastName(key)
-  return /\d/.test(value) ? !/market|country|id$|date$/.test(name)
+  return /\d/.test(value) ? !/market|country|(?<!b)id$|date$/.test(name)
     : /(?:price|bid|budget|amount|value|clusive)$/.test(name) || marketOf(key.split('.').pop() ?? '') !== ''
 }
 const isPrice = (key: string): boolean => /price/i.test(key) && !/min|max|cost|royalt|tax|currency|price_?id/i.test(key.replace(/tax_?|vat_?/gi, ''))
@@ -234,7 +234,7 @@ const NOT_THE_VALUE = /suggest|recommend|min|max|range|adjust|placement|percent|
 /** An amount of money by the word in its field name. */
 const moneyFact = (name: string, key: RegExp, allowed: string): Fact => ({
   name, allowed: [amount(allowed)],
-  read: ({ fields }) => fields.filter((f) => key.test(f.key) && !NOT_THE_VALUE.test(f.key)).map(({ value }) => amount(value)).filter(Boolean),
+  read: ({ fields }) => fields.filter((f) => key.test(f.key) && !NOT_THE_VALUE.test(f.key)).map((f) => (unreadable(f) ? f.value : amount(f.value))).filter(Boolean),
 })
 const isAsin = (word: string): boolean => /^B0[A-Z0-9]{8}$/.test(word)
 /** Products by ASIN. One that looks like an ISBN counts only in a field that is called so. */

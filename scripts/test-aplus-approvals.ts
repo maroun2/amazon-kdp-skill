@@ -150,6 +150,34 @@ describe('A+ commands', { concurrency: 2 }, () => {
     assertUnknown(after, ['apply-asin', 'submit-aplus'])
     assert.match(after.error.message, /also applied to B0EXAMPLE2/)
   })
+  test('aplus:submit: a product elsewhere on the page is not an applied one', async () => {
+    const footers = ['<footer><p>See also B0EXAMPLE2</p></footer>', '<footer><ul><li>B0EXAMPLE2</li></ul></footer>', '<div><p>Also bought</p><ul><li>B0EXAMPLE2</li></ul></div>']
+    const table = (asins: string[]) => (asins.length ? `<li><table>${asins.map((asin) => `<tr><td>${asin}</td></tr>`).join('')}</table></li>` : '')
+    for (const [i, footer] of footers.entries()) {
+      const name = `Footer ${i}`
+      const setup = account({ name, id: `EXAMPLEPROJECT3${i}`, list: i ? products : table })
+      const view = setup.pages[`/EXAMPLEPROJECT3${i}/view`] as () => string
+      setup.pages[`/EXAMPLEPROJECT3${i}/view`] = () => view() + footer
+      const live = await approvedRun(aplusSubmit, { ...submit, name }, setup)
+      assert.equal(live.error, undefined, `${footer}: ${live.error?.stack}`)
+      assert.deepEqual(live.writes, ['apply-asin', 'submit-aplus'])
+    }
+  })
+  test('aplus:submit: without a table of applied products on the project page nothing is clicked', async () => {
+    const less = (page: string, footer: string) => page.replace(/(<div>Applied ASINs<\/div><div>\d+<\/div>)<ul>.*?<\/ul>/s, '$1') + footer
+    for (const [i, footer] of ['', '<footer><ul><li>B0EXAMPLE1</li></ul></footer>'].entries()) {
+      const [name, id] = [`No table ${i}`, `EXAMPLEPROJECT4${i}`]
+      const missing = account({ name, id })
+      const view = missing.pages[`/${id}/view`] as () => string
+      missing.pages[`/${id}/view`] = () => less(view(), footer)
+      const dry = await run(aplusSubmit, { ...submit, name }, false, missing)
+      assert.equal(dry.error?.code, 'applied_products', String(dry.error?.stack ?? JSON.stringify(dry.result)))
+      // The table is there for the approval, and gone when the live run starts.
+      const live = await approvedRun(aplusSubmit, { ...submit, name }, account({ name, id }), missing)
+      assert.equal(live.error?.code, 'applied_products', String(live.error?.stack ?? JSON.stringify(live.result)))
+      assert.deepEqual([live.writes, live.committed], [[], []])
+    }
+  })
   test('aplus:submit: a project that is still a draft afterwards is an unknown outcome', async () => {
     assertUnknown(await approvedRun(aplusSubmit, { ...submit, name: 'Stuck A+' }, account({ name: 'Stuck A+', id: 'EXAMPLEPROJECT07', stuck: true })), ['apply-asin', 'submit-aplus'])
   })

@@ -4,7 +4,7 @@
  * before "Apply content" and before the last click, and a difference stops the run.
  * Dry run (default): read-only pre-check (project exists, status Draft, module images render);
  * clicks nothing that edits. --confirm: Edit > Next: Apply ASINs > pick the ASIN > Apply content
- * (the whole applied list must be exactly that ASIN; checked again at the last click and afterwards) > Next: Review & submit > Submit for approval >
+ * (the project page must have its applied-products table before the first click; the whole applied list must be exactly that ASIN; checked again at the last click and afterwards) > Next: Review & submit > Submit for approval >
  * confirm dialog, once (once-ledger). Done only when the project is no longer a draft.
  *   npm run aplus:submit -- spec.json [--confirm] [--out DIR]     spec: { "name", "asin", "modules"? }
  */
@@ -37,6 +37,12 @@ export const command: CommandDef<SubmitSpec> = {
     const prior = await onceStatus(once)
     if (prior) throw new CmdError('already_done', `"${spec.name}" was already submitted for ${spec.asin} at ${prior.at}. Run aplus:preview.`)
     if (p.status !== 'Draft') throw new CmdError('not_draft', `Project status is ${p.status}; only a Draft is submitted. Nothing changed.`, p.row)
+    // Without a readable table the result could not be checked, so nothing is clicked.
+    const provable = (applied: Awaited<ReturnType<typeof readApplied>>) => {
+      const problem = appliedProblem(applied, applied?.asins.filter(asin => asin === spec.asin) ?? [])
+      if (problem) throw new CmdError('applied_products', `Approved is ${spec.asin} alone, but ${problem}. Nothing changed.`, applied)
+    }
+    provable(await readApplied(page))
     const images = project.content.images.length
     if (!images || (spec.moduleCount !== null && images < spec.moduleCount)) throw new CmdError('modules_missing', `Preview renders ${images} images; spec lists ${spec.moduleCount ?? 'no'} modules.`)
     const OPEN = 'Submit for approval (open dialog)', CONFIRM = 'Submit for approval (confirm dialog)'
@@ -79,12 +85,13 @@ export const command: CommandDef<SubmitSpec> = {
     let ticked = false
     for (let i = 0; i < await cb.count(); i++) { const c = cb.nth(i); if (await c.isVisible()) { await c.check({ force: true }).catch(() => {}); ticked = await c.isChecked(); break } }
     if (!ticked) throw new CmdError('form_changed', 'Could not tick the ASIN row.')
-    await commit('Apply content', page.getByText('Apply content', { exact: true }), /^apply content$/i, { precheck: async () => { await unchanged() } })
+    await commit('Apply content', page.getByText('Apply content', { exact: true }), /^apply content$/i, { precheck: async () => { provable((await unchanged()).applied) } })
     await page.waitForTimeout(8000)
     await dump('asin-applied')
     let applied = await readApplied(page)
     for (let look = 0; !applied?.asins.length && look < 5; look++) { await page.waitForTimeout(3000); applied = await readApplied(page) }
-    only(applied, 'Not submitted.')
+    // The project, opened again, has the table: that was checked before the click.
+    only(applied ?? (await unchanged()).applied, 'Not submitted.')
     await page.getByRole('button', { name: 'Next: Review & submit', exact: true }).click(); await page.waitForTimeout(9000)
     await dump('review')
     const open1 = page.getByText('Submit for approval', { exact: true })

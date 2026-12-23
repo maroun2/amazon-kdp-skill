@@ -224,21 +224,56 @@ export async function toggleDisabled(page: Page, text: string): Promise<boolean 
 }
 
 /**
- * The products a project is applied to, from everything the page holds after "Applied ASINs", also
- * inside web components and below the visible part. Null when the page does not have that label.
+ * The products a project is applied to, from the table or list that follows "Applied ASINs", also its
+ * rows inside web components and below the visible part. An ASIN anywhere else is not an applied one.
+ * Null when the page does not have that label with a table right after it.
  * `count` is the number beside the label, the highest one when the label is there twice.
  */
 export async function readApplied(page: Page): Promise<{ count: number | null; asins: string[] } | null> {
   const [before, ...sections] = (await deepText(page)).split(/\bApplied ASINs\b/)
   if (before === undefined || !sections.length) return null
   const counts = sections.map(text => text.match(/^\s*\(?\s*(\d{1,4})\s*(?:\)|\n|$)/)?.[1]).filter(count => count !== undefined).map(Number)
-  const asins = sections.join(' ').split(/[^A-Z0-9]+/i).filter(word => ASIN_RE.test(word))
+  const tables = await appliedTables(page)
+  if (!tables.length) return null
+  const asins = tables.join(' ').split(/[^A-Z0-9]+/i).filter(word => ASIN_RE.test(word))
   return { count: counts.length ? Math.max(...counts) : null, asins: [...new Set(asins)] }
+}
+
+/** Text of each table or list that has "Applied ASINs" as its caption, or before it with only the number between them. */
+async function appliedTables(page: Page): Promise<string[]> {
+  return page.evaluate(`(() => {
+    const skip = /^(SCRIPT|STYLE|NOSCRIPT)$/
+    const inside = (n) => (n.nodeType === 1 && n.shadowRoot ? [n.shadowRoot, ...n.childNodes] : [...n.childNodes])
+    const words = (n) => (n.nodeType === 3 ? n.textContent : skip.test(n.tagName) ? '' : inside(n).map(words).join(' '))
+    const tables = new Set()
+    let open = false
+    const walk = (n) => {
+      if (n.nodeType === 3) {
+        const [, after] = n.textContent.split(/\\bApplied ASINs\\b/)
+        if (after !== undefined) {
+          const own = n.parentElement?.closest('caption, thead')?.closest('table')
+          if (own) tables.add(own)
+          open = !own
+        }
+        if (!/^[\\s\\d()]*$/.test(after ?? n.textContent)) open = false
+        return
+      }
+      if (n.nodeType !== 1 && n.nodeType !== 11) return
+      if (n.nodeType === 1) {
+        if (skip.test(n.tagName)) return
+        if (/^(FOOTER|NAV|ASIDE)$/.test(n.tagName)) open = false
+        if (open && (/^(TABLE|UL|OL)$/.test(n.tagName) || /^(table|grid|treegrid|list)$/.test(n.getAttribute('role')))) { tables.add(n); open = false; return }
+      }
+      inside(n).forEach(walk)
+    }
+    walk(document.body)
+    return [...tables].map(words)
+  })()`) as Promise<string[]>
 }
 
 /** Why these are not exactly the approved products, or null. A page that shows only a number, or fewer rows than it, proves nothing. */
 export function appliedProblem(applied: Awaited<ReturnType<typeof readApplied>>, wanted: readonly string[]): string | null {
-  if (!applied) return 'the page shows no list "Applied ASINs"'
+  if (!applied) return 'the page shows no table "Applied ASINs"'
   const { count, asins } = applied
   const other = asins.filter(asin => !wanted.includes(asin))
   if (other.length) return `the project is also applied to ${other.join(', ')}`
