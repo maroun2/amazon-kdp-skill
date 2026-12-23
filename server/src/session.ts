@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { BrowserContext } from 'playwright'
-import { atomicPrivateJson, withPrivateLock } from './privateState.js'
+import { atomicPrivateJson, requireOwnDir, withPrivateLock } from './privateState.js'
 import { SESSION_DIR, SESSION_FILE } from './config.js'
 
 export async function sessionExists(): Promise<boolean> {
@@ -15,6 +15,7 @@ export async function sessionExists(): Promise<boolean> {
 
 export async function ensureSessionDir(): Promise<void> {
   await fs.mkdir(SESSION_DIR, { recursive: true, mode: 0o700 })
+  await requireOwnDir(SESSION_DIR)
   // mkdir's mode is masked by the umask, and an existing dir keeps its old mode.
   await fs.chmod(SESSION_DIR, 0o700).catch(() => {})
 }

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
+import path from 'node:path'
 import { APPROVALS_FILE } from './config.js'
-import { atomicPrivateJson, OperationBusyError, readPrivateFile, withPrivateLock } from './privateState.js'
+import { atomicPrivateJson, OperationBusyError, readPrivateFile, requireOwnDir, withPrivateLock } from './privateState.js'
 
 /**
  * Approvals for actions that change a live book.
@@ -135,6 +136,7 @@ let queue: Promise<unknown> = Promise.resolve()
 
 async function exclusive<T>(fn: (data: ApprovalsFile) => Promise<T>): Promise<T> {
   const run = queue.then(async () => {
+    await requireOwnDir(path.dirname(APPROVALS_FILE)).catch((e: Error) => { throw new ApprovalsInvalidError(e.message) })
     for (let attempt = 0; ; attempt++) {
       try {
         return await withPrivateLock(`${APPROVALS_FILE}.lock`, async () => fn(await read()))

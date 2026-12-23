@@ -9,8 +9,23 @@ export class OperationBusyError extends Error {
   constructor() { super('Another KDP operation owns session lock. Wait for it to finish.'); this.name = 'OperationBusyError' }
 }
 
+/**
+ * Others who can write to the directory can replace any file in it, whatever the file's
+ * own mode is. It is not repaired silently: what is in it may already be theirs.
+ */
+export async function requireOwnDir(dir: string): Promise<void> {
+  let stat
+  try { stat = await fs.stat(dir) } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw e
+  }
+  if (!stat.isDirectory() || stat.uid !== process.getuid?.()) throw new Error(`${dir} is not a directory owned by this user.`)
+  if ((stat.mode & 0o022) !== 0) throw new Error(`Other users can write to ${dir}. Look at what is in it, then run: chmod 700 ${dir}`)
+}
+
 export async function atomicPrivateJson(file: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+  await requireOwnDir(path.dirname(file))
   const temp = `${file}.${randomUUID()}.tmp`
   try {
     const handle = await fs.open(temp, 'wx', 0o600)
@@ -39,6 +54,7 @@ async function openOwn(file: string, flags: number): Promise<fs.FileHandle | nul
 
 /** `exposed` means other users could read or change the file. */
 export async function readPrivateFile(file: string): Promise<{ text: string; exposed: boolean } | null> {
+  await requireOwnDir(path.dirname(file))
   const handle = await openOwn(file, constants.O_RDONLY)
   if (!handle) return null
   try {
@@ -46,32 +62,26 @@ export async function readPrivateFile(file: string): Promise<{ text: string; exp
   } finally { await handle.close() }
 }
 
-/** Kernel lock releases on crash. Child owns lock until parent closes stdin. */
+/**
+ * Kernel lock, released by a crash too. The lock is taken on the file that was opened and
+ * checked, not on its name, and belongs to this process as long as `handle` is open.
+ */
 export async function withPrivateLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+  await requireOwnDir(path.dirname(file))
   const handle = await openOwn(file, constants.O_WRONLY | constants.O_CREAT)
-  await handle?.chmod(0o600)
-  await handle?.close()
-  const gate = spawn(await resolveSystemCommand('flock'), ['-n', '-E', '75', file, process.execPath, '-e',
-    'process.stdout.write("locked\\n");process.stdin.resume();process.stdin.on("end",()=>process.exit(0))'],
-    { stdio: ['pipe', 'pipe', 'pipe'] })
+  if (!handle) throw new Error(`${file} could not be created.`)
   try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Session lock helper timed out.')), 5000)
-      gate.once('error', error => { clearTimeout(timer); reject(error) })
-      gate.once('exit', code => { clearTimeout(timer); reject(code === 75 ? new OperationBusyError() : new Error(`Session lock helper exited (${code}).`)) })
-      gate.stdout.once('data', () => { clearTimeout(timer); resolve() })
-    })
+    await handle.chmod(0o600)
+    const flock = spawn(await resolveSystemCommand('flock'), ['-n', '-E', '75', '3'], { stdio: ['ignore', 'ignore', 'ignore', handle.fd], timeout: 5000 })
+    const code = await new Promise<number | null>((resolve, reject) => { flock.once('error', reject); flock.once('exit', resolve) })
+    if (code === 75) throw new OperationBusyError()
+    if (code !== 0) throw new Error(`Session lock helper failed (${code ?? 'timed out'}).`)
+    // Another process opens the file by its name, so the name must still lead to the locked file.
+    const [locked, named] = await Promise.all([handle.stat(), fs.lstat(file).catch(() => null)])
+    if (named?.ino !== locked.ino || named.dev !== locked.dev) throw new Error(`${file} was replaced while it was being locked. Nothing was done.`)
     return await fn()
-  } finally {
-    if (gate.exitCode === null && gate.signalCode === null) {
-      await new Promise<void>(resolve => {
-        const timer = setTimeout(() => { gate.kill('SIGTERM'); resolve() }, 1000)
-        gate.once('exit', () => { clearTimeout(timer); resolve() })
-        gate.stdin.end()
-      })
-    }
-  }
+  } finally { await handle.close() }
 }
 
 /** systemd on NixOS may omit system profile from PATH; use existing binaries only. */

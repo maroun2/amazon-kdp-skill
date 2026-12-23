@@ -284,6 +284,12 @@ test('approvals file: anything but a private regular file with valid records is 
   broken.push(['same code twice', JSON.stringify(twice)])
   for (const [what, text] of broken) { await put(text); await refused(/not a valid approvals file|altered/, what) }
 
+  for (const mode of [0o777, 0o720]) {
+    await put(good)
+    await fs.chmod(dir, mode)
+    try { await refused(/Other users can write/, `directory ${mode.toString(8)}`) } finally { await fs.chmod(dir, 0o700) }
+  }
+
   await put(good)
   await consumeApproval(intent)
   // The lock file is not followed through a link either.
