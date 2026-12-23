@@ -7,8 +7,8 @@ place of its check is listed in [WRITE-PATHS.md](WRITE-PATHS.md).
 
 ## Approvals
 
-Publishing, unpublishing, deleting, archiving and approving a print proof change a live book or
-cannot be undone. Each needs an approval, and the check sits directly before the click
+Publishing, unpublishing, deleting, archiving, approving a print proof and assigning a free ISBN
+change a live book or cannot be undone. Each needs an approval, and the check sits directly before the click
 (`pressIrreversible` in `server/src/writeGate.ts`). A route, a script or a later caller cannot go
 around it, because the browser page itself swallows clicks on such buttons.
 
@@ -20,17 +20,20 @@ npm run title:delete -- TITLE_ID paperback   # the same command now goes through
 
 `npm run approve -- list`, `show CODE` and `revoke CODE` manage them.
 
-- An approval covers one action, one title, one format and the exact values: price, metadata,
-  categories, and uploaded files by content hash. If any of them changes, it no longer matches.
+- An approval covers one action, one title, one format and the exact values. For publishing, these are
+  read from the saved draft on KDP, not from the request: price per market, rights, metadata,
+  categories, release settings, and files by content hash. If any of them changes, it no longer matches.
+- Values that the page does not show are listed as "not checked". They go live as they are.
 - It works once. It is spent immediately before the click, so a run that stops earlier keeps it.
-  After the click it is gone, even if Amazon then reports an error: look at the book before retrying.
+  After the click it is gone, even if Amazon then reports an error.
 - It expires after 30 minutes (`--ttl MINUTES`, 120 at most).
 - The code names a request. It is not a secret and gives nobody any access.
 - Creating and publishing in one run is refused. A new book has no title ID to approve yet.
-- Publishing needs `pricing.listPriceUsd`. The page is reloaded and compared with the approved
-  price before the click.
-- Publishing a print book whose files are uploaded in the same run also needs an approval for the
-  proof. A dry run lists all codes at once.
+- Publishing needs `pricing.listPriceUsd`. The page is compared with it before the click.
+- What is approved must already be saved. So a live run first saves what differs, then asks. For a
+  print book with new files that makes up to three live runs: save the files and ask for the proof,
+  save the price and ask for publishing, publish.
+- A proof can only be approved for files that this tool uploaded, because only their content is known.
 
 **What this buys:** a mistaken, repeated or altered command cannot change a live book, and an
 approval cannot drift to another book or price.
@@ -43,14 +46,24 @@ run `npm run approve`, or write the approvals file itself.
 command that needs it stops with `approvals_invalid`. The file is left as it is, so you can look at
 it. Remove it afterwards and ask for the approvals again.
 
+## When the result is not known
+
+An action is reported as done only when a freshly loaded page shows it. Anything else after the click
+ends with `outcome_unknown`, exit code 1, and the text "check the account by hand, do not repeat". Look
+at the book on kdp.amazon.com before doing anything else with it. One known case is not an error: a
+proof approved while pricing was already open leaves no visible trace on KDP, so it always ends this way.
+
 ## Draft saves
 
 Saving a draft, uploading a file and creating an empty title need no approval. A draft save reads
 the label of the button it is about to press. If the page offers only "Save and Publish", it stops
 with `draft_save_unavailable`, and nothing is saved.
 
-Assigning a free ISBN counts as a draft step here, although KDP does not take an ISBN back. Set
-`content.printSettings.assignFreeIsbn` to `false` to prevent it.
+Nothing is filled in that was not asked for: no free ISBN, no ink type, no answer about adult or
+AI-generated content. If the page has no field for a wanted setting, the run stops before saving.
+
+An uploaded file gets the start of its hash added to its name (`book-1a2b3c4d5e6f.pdf`). KDP shows only
+the name, and this way the name says which version it is.
 
 ## Dry runs
 
@@ -120,8 +133,9 @@ There is no switch that turns off the token, the approvals or the write gate.
 - In draft mode it stops clicks and key presses on such buttons, form submits through them, and
   direct calls through Playwright's request API. It does not stop code inside a page that sends a
   request without a button, by `fetch()` or `form.submit()`. Nothing in this repo does that.
-- KDP does not show the content of an uploaded file. A proof approval for a file that was not
-  uploaded by this tool is bound to its name only.
+  `KDP_DRAFT_REQUESTS=allowlist` closes this gap, but its list has to be made on the live site first.
+  Until then, do not leave live runs unattended. See
+  [WRITE-PATHS.md](WRITE-PATHS.md#not-covered-requests-without-a-button).
 - The tests use local pages that imitate KDP. They cannot notice when Amazon changes a page.
 
 ## Tests

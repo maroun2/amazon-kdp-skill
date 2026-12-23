@@ -126,17 +126,22 @@ Global rate limit (random 4-10s before every request)
 Always **dry-run one book** before live writes on additional books. Everything is a dry run unless
 the script gets `--live` or the request says exactly `"dryRun": false`. A dry run cannot write.
 
-**Publish, unpublish, delete, archive and proof approval need the user's approval.** The first
+**Publish, unpublish, delete, archive, proof approval and a free ISBN need the user's approval.** The first
 attempt is refused with `approval_required`, a summary and a six-character code. Then:
 
-1. Show the user the whole summary: action, title, format, price, values and files.
+1. Show the user the whole summary: action, title, format, price, values and files. Name the values
+   marked "not checked": nobody has looked at those.
 2. Wait for a clear yes to exactly that. An earlier or general "go ahead" does not count.
 3. Run `npm run approve -- CODE`, then the same command again within 30 minutes.
 
 **Never run `approve` without that yes.** The tool cannot tell who ran it. The approval works once
 and only for the values shown; if anything changes, ask again.
 
-- `publish:book` without `--live` and with `"publish": true` prints all codes of the run at once.
+- **`outcome_unknown` means: stop.** The change may have gone through. Tell the user to check the
+  account by hand. Do not run the command again, and do not try another way.
+- A nonzero exit code means it was not done, or not proven. Never report such a run as a success.
+- Publishing approves the draft as saved on KDP. With changes still to save, the first live run saves
+  them and then stops with the code. New print files add one more round for the proof.
 - `draft_save_unavailable` means KDP offers only "Save and Publish", typically for a live book.
   Nothing was saved. Changing it means publishing it, so ask for that approval.
 - `write_blocked` means a dry run or a script tried to write. Do not work around it.
@@ -164,7 +169,7 @@ If recovery exhausts retries, read `errors` and `recoveryLog`, then fix the unde
 3. **Never commit** `.kdp-session/` or downloaded `.xlsx` files.
 4. **Rate limiting**: the server waits a random 4-10s before every KDP page load and API call (`KDP_REQUEST_DELAY_MIN_MS` / `KDP_REQUEST_DELAY_MAX_MS`). Do not bypass this.
 5. **Metadata/pricing updates**: dry-run one book, then apply live changes **one book per request**.
-6. **Verify saves** by re-reading metadata from KDP (built into update flows).
+6. **Saves are verified** on a freshly loaded page by the tool. Without that proof they end as `outcome_unknown`.
 7. **Categories**: writable via browse node IDs or modal path picker (`POST /api/kdp/categories/update` or publish wizard).
 8. **Publish**: use `npm run publish:book` dry-run first; live publish requires `"publish": true`, `--live` and an approval. **One book per `publish:book` invocation.**
 

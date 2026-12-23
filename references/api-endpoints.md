@@ -128,5 +128,6 @@ Every request needs the API token. The npm scripts send it. For any other endpoi
 | 403 | forbidden_origin, forbidden_host | Request came from a web page or under a foreign host name |
 | 409 | draft_save_unavailable | The page offers only "Save and Publish"; nothing was saved |
 | 409 | write_blocked | A write was tried in a dry run or past the write gate; nothing was sent |
+| 502 | outcome_unknown | Something was sent to Amazon and nothing proves what it did. Check the account by hand, do not repeat |
 | 502 | kdp | KDP page/API error |
 | 400 | validation | Bad request body |

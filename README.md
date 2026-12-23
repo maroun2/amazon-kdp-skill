@@ -43,14 +43,15 @@ Then ask your agent things like:
 | **Analysis** | Keyword gaps, missing categories, duplicate keywords |
 | **Updates** | Title, subtitle, description, keywords, author, categories |
 | **Pricing** | List price, territory prices, KDP Select, royalty plan |
-| **Content** | Upload interior/cover PDFs, assign free ISBN |
+| **Content** | Upload interior/cover PDFs, assign free ISBN (needs approval) |
 | **Publishing** | Create draft, run full wizard, publish (dry-run by default) |
 | **Account** | Catalog size, vendor code, title/ASIN listing |
 
 Changes are a **dry run** unless you ask for a live one. Anything that affects a live book also needs your approval:
 
 ```bash
-npm run publish:book -- book.json          # dry run; shows what would go live and prints a code
+npm run publish:book -- book.json          # dry run; saves nothing
+npm run publish:book -- book.json --live   # saves the draft, shows what would go live and prints a code
 npm run approve -- K7M2QX                  # you agree to exactly that
 npm run publish:book -- book.json --live   # publishes, once
 ```

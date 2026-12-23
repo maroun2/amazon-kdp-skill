@@ -9,30 +9,50 @@ which installs the gate before the first page. Access is `read` unless the calle
 ## Changes that need an approval
 
 The approval is spent in `pressIrreversible()`, between the last look at the page and the click.
-Its button must carry the expected label, and the click works on that one button only.
+Its button must carry the expected label, and the click works on that one button only. The last
+column says what has to be seen on a freshly loaded page before the action is reported as done.
 
-| Write path | Entry points | Click and check | Approval covers |
-| --- | --- | --- | --- |
-| Publish, or publish changes to a live book | `POST /publish`, `publish:book --live`, `kdp-cli publish --live` | `publishOnPage()` in `kdpPublish.ts` | title, format, details, categories, prices, file hashes, print settings |
-| Unpublish | `POST /titles/unpublish`, `title:unpublish` | `unpublishTitleOnPage()` in `kdpTitleActions.ts` | title, format |
-| Delete a draft | `POST /titles/delete`, `title:delete` | `deleteTitleOnPage()` in `kdpTitleActions.ts` | title, format |
-| Archive | `POST /titles/archive`, `title:archive` | `archiveTitleOnPage()` in `kdpTitleActions.ts` | title, format |
-| Approve the print proof | `approve-proof`, and `publish:book` when it uploads print files | `approvePrintProof()` in `kdpContentWait.ts` | title, format, both files by name and hash |
+| Write path | Entry points | Click and check | Approval covers | Proof |
+| --- | --- | --- | --- | --- |
+| Publish, or publish changes to a live book | `POST /publish`, `publish:book --live` | `publishOnPage()` in `kdpPublish.ts` | the draft as KDP has it stored: Bookshelf status, details, keywords, categories, release settings, public domain, files with hashes, print settings, price per market, rights | Bookshelf status changes to "In review", "Publishing" or "Live" |
+| Unpublish | `POST /titles/unpublish`, `title:unpublish` | `unpublishTitleOnPage()` in `kdpTitleActions.ts` | title, format | Bookshelf status "Unpublished" |
+| Delete a draft | `POST /titles/delete`, `title:delete` | `deleteTitleOnPage()` in `kdpTitleActions.ts` | title, format | gone from a complete Bookshelf that still lists all other titles |
+| Archive | `POST /titles/archive`, `title:archive` | `archiveTitleOnPage()` in `kdpTitleActions.ts` | title, format | same |
+| Approve the print proof | `approve-proof`, and `publish:book` when it uploads print files | `approvePrintProof()` in `kdpContentWait.ts` | title, format, both files by name and hash; a file of unknown content stops it | pricing was locked before and is open after |
+| Assign a free ISBN | `publish:book --live` with `assignFreeIsbn: true` | `assignFreeKdpIsbn()` in `kdpContentUpdate.ts` | title, format | an ISBN on the content page |
 
 The "Are you sure?" button that follows goes through `confirmIrreversible()`. It accepts only the
-grant that `pressIrreversible()` returned, once, on the same page, within two minutes.
+grant that `pressIrreversible()` returned, once, on the same page, within two minutes. A dialog that
+was open before the first click stops the action.
+
+A publish approval lists every value it looked for. "not checked" next to a value means that the page
+did not show it. The draft is read again directly before the click, and any difference stops it.
+
+## Success, failure, unknown
+
+`proveOutcome()` in `writeGate.ts` wraps everything after a click or an upload that Amazon may have
+acted on. If the proof is missing, for whatever reason, the result is `outcome_unknown`: HTTP 502,
+exit code 1, and "check the account by hand, do not repeat". Such a write is never sent again by
+itself, and a batch stops there. Draft saves of details are the one exception: they are tried again
+when a fresh page shows that KDP did not store them, and end as `outcome_unknown` if it never does.
+
+The command line reports success only when the answer says that the work was done
+(`failureOf()` in `scripts/lib/apiClient.mjs`). A connection lost after a write was sent is
+`outcome_unknown` too.
 
 ## Draft changes, no approval
 
 These need `draft` access, so a dry run cannot do them. None can press a button from the table
-above: the page swallows the click, and `clickDraftControl()` never picks such a button.
+above: the page swallows the click, and `clickDraftControl()` never picks such a button. Each save and
+upload checks that the open page belongs to exactly this title and format (`requireBookPage()`), and is
+proven by reading the stored values back.
 
 | Write path | Entry points | Check |
 | --- | --- | --- |
 | Save details | `POST /metadata/update`, `/batch`, `update:metadata --live`, `publish:book --live` | `saveDraft()` → `clickDraftControl()` |
 | Save prices | `POST /pricing/update`, `/batch`, `publish:book --live` | `saveDraft()` → `clickDraftControl()`; "Save and Continue" is never used on this page |
 | Save categories | `POST /categories/update`, `publish:book --live` | `requireDraftAccess()` in `kdpCategories.ts`, then `saveDraft()` |
-| Save content page, assign free ISBN | `POST /content/upload`, `publish:book --live` | `clickDraftControl()` |
+| Save content page | `POST /content/upload`, `publish:book --live` | `saveDraft()` → `clickDraftControl()` |
 | Upload a file | `POST /content/upload`, `/batch`, `publish:book --live`, `upload:print-content` | `uploadFile()` in `uploadQuota.ts` |
 | Create an empty title | `POST /titles/create`, `title:create --live`, `publish:book --live` with `create` | `requireDraftAccess()` in `kdpCreateTitle.ts` |
 
@@ -42,8 +62,22 @@ Reads and dry runs have `read` access. The gate aborts every request that is not
 OPTIONS, except Amazon sign-in (`/ap/`) and the bot check (`*.awswaf.com`), and never connects a
 WebSocket. Direct writes through Playwright's request API are refused in both modes.
 
-The one-off scripts under `scripts/` that are not listed here run with `read` access. If one tries
-to save something, it stops with `write_blocked`.
+Error recovery (`kdpRecovery.ts`) closes dialogs, waits and reloads. It saves nothing and approves nothing.
+
+## Not covered: requests without a button
+
+In draft mode the gate checks buttons. A request that a page sends by itself has none, and this code
+names no KDP endpoint for publishing, deleting or submitting that could be blocked by its address. So
+every new host and path that is not GET, HEAD or OPTIONS is written to
+`~/.config/amazon-kdp-skill/draft-requests.txt` (mode 0600, ids replaced by `*`, no query strings).
+With `KDP_DRAFT_REQUESTS=allowlist` only the listed requests leave the browser.
+
+**This list has to be made and switched on before the tool may be used without a person watching:**
+
+1. Save one draft of each kind (details, categories, content, pricing) while a person watches.
+2. Read the file. Delete lines that are not needed. Lines starting with `approved` followed an
+   approved click and never allow a draft request.
+3. Set `KDP_DRAFT_REQUESTS=allowlist` and save each kind once more.
 
 ## Tests
 
@@ -51,5 +85,6 @@ to save something, it stops with `write_blocked`.
 | --- | --- |
 | Each path in the first table fails without an approval, and with one for another title or value | `scripts/test-write-approvals.ts` |
 | Pricing page with only "Save and Publish": a draft save stops, nothing is sent | `scripts/test-write-gate.ts` |
+| Success only with proof; approvals of the stored draft; free ISBN; request log and allowlist | `scripts/test-outcomes.ts` |
 | Dry runs send no write request; draft paths fail with `read` access | `scripts/test-write-gate.ts` |
-| Server token, `Host`, `Origin`, approval store, command line | `scripts/test-server-authz.ts` |
+| Server token, `Host`, `Origin`, approval store, command line and its exit codes | `scripts/test-server-authz.ts` |
