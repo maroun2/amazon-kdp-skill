@@ -135,9 +135,11 @@ describe('dry runs cannot write', { concurrency: 4 }, () => {
         await assert.rejects(call(), blocked)
       }
       await page.waitForLoadState()
+      const stopped = () => gate.blockedWrites(context).filter((b) => b.kind === 'request').length
+      for (let look = 0; stopped() < 8 && look < 50; look++) await new Promise((r) => setTimeout(r, 200))
+      assert.ok(stopped() >= 8, `${stopped()} requests were stopped`)
       await new Promise((r) => setTimeout(r, 300))
       assert.deepEqual(f.writes(), [])
-      assert.ok(gate.blockedWrites(context).filter((b) => b.kind === 'request').length >= 8)
     })
   })
 
