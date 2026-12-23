@@ -139,15 +139,20 @@ const amount = (text: string): string => {
 }
 const isPrice = (key: string): boolean => /price/i.test(key) && !/min|max|cost|royalt|tax|currency|price_?id/i.test(key.replace(/tax_?|vat_?/gi, ''))
 
+/** Prices may be listed by currency while the approval lists countries that share it. */
+const sharedWith = (market: string, prices: ReadonlyArray<readonly [string, string]>): string[] =>
+  prices.filter(([other]) => sameMarket(market, other)).map(([, price]) => price)
 /** Prices the request names, as "USD 9.99"; only the amount when it does not say for which market. */
-const priceFact = (market: string, price: string, all: readonly string[]): Fact => ({
+const priceFact = (market: string, price: string, prices: ReadonlyArray<readonly [string, string]>): Fact => ({
   name: `prices.${market}`,
   allowed: [price],
   read: ({ fields }) => fields.filter(({ key }) => isPrice(key)).flatMap((field) => {
     const named = amount(field.value)
     if (!named) return []
-    if (field.market ? sameMarket(field.market, market) : !all.includes(named)) return [named]
-    return !field.market && named === price ? [named] : []
+    if (field.market === market) return [named]
+    const possible = field.market ? sharedWith(field.market, prices) : prices.map(([, one]) => one)
+    if (field.market && !sameMarket(field.market, market)) return []
+    return named === price || !possible.includes(named) ? [named] : []
   }),
 })
 const strangePrices = (markets: readonly string[]): Fact => ({
@@ -170,11 +175,12 @@ const DETAIL_FIELDS: Record<string, string> = {
 function publishFacts(values: Record<string, unknown>): Fact[] {
   const pricing = (values.pricing ?? {}) as Record<string, unknown>
   const details = (values.details ?? {}) as Record<string, unknown>
-  const prices = Object.entries((pricing.prices ?? {}) as Record<string, string>).map(([market, price]) => [market, amount(String(price))])
-  const all = prices.map(([, price]) => price)
+  const listed = Object.entries((pricing.prices ?? {}) as Record<string, string>)
+  // A price that the page did not show is in the approval as "not checked".
+  const prices = listed.map(([market, price]) => [market, amount(String(price))] as const).filter(([, price]) => price)
   const known = (value: unknown): value is string | boolean => value !== undefined && value !== 'not checked' && !Array.isArray(value)
-  const facts = prices.map(([market, price]) => priceFact(market, price, all))
-  if (prices.length > 0) facts.push(strangePrices(prices.map(([market]) => market)))
+  const facts = prices.map(([market, price]) => priceFact(market, price, prices))
+  if (prices.length > 0) facts.push(strangePrices(listed.map(([market]) => market)))
   if (known(pricing.territory)) facts.push(named('territory', /^(?:territory(?:selection)?(?:type)?|worldwiderights)$/, String(pricing.territory), (v) => (v === 'true' ? 'worldwide' : v === 'false' ? 'individual' : v)))
   if (known(pricing.royalty)) facts.push(named('royalty', /^royalty(?:plan|rate)$/, String(pricing.royalty), (v) => v.match(/70|35/)?.[0] ?? v))
   if (known(pricing.homeMarketplace)) facts.push(named('homeMarketplace', /^homemarketplace$/, String(pricing.homeMarketplace), plain))

@@ -33,7 +33,7 @@ export const shell = (body: string): string => `<!doctype html><title>KDP fixtur
 <style>.a-button{display:inline-block;position:relative;padding:6px}.a-button-input{position:absolute;inset:0;opacity:.01;width:100%;height:100%}</style>
 <script>
   async function send(action) {
-    const values = Object.fromEntries([...document.querySelectorAll('input[name]')].filter((e) => e.type !== 'radio' || e.checked).map((e) => [e.name, e.value]))
+    const values = Object.fromEntries([...document.querySelectorAll('input[name]')].filter((e) => !['radio', 'checkbox'].includes(e.type) || e.checked).map((e) => [e.name, e.value]))
     await fetch('/fixture/' + action, { method: 'POST', body: JSON.stringify(values) })
     if (action === 'publish') document.body.insertAdjacentHTML('beforeend', '<p>Your book has been submitted.</p>')
   }

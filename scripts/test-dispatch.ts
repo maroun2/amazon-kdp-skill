@@ -139,6 +139,25 @@ describe('the click sends what was approved', () => {
   })
 })
 
+describe('what a publish request says about prices', () => {
+  const says = async (prices: Record<string, string>, body: unknown) => {
+    const { bindingOf, judge } = await import('../server/src/dispatchGuard.js')
+    const binding = bindingOf({ action: 'publish', titleId: TITLE, format: 'paperback', values: { pricing: { prices } } })
+    const request = { method: () => 'POST', url: () => 'https://kdp.amazon.com/x', headers: () => ({ 'content-type': 'application/json' }), postData: () => JSON.stringify(body) }
+    return judge(binding, request, { pageUrl: 'https://kdp.amazon.com/x', targetSeen: true, mustCarry: [] }).is
+  }
+  test('by market, by currency, and when the approval has a gap', async () => {
+    const prices = { US: '9.99', DE: '8.49', FR: '8.99', UK: 'not checked' }
+    assert.equal(await says(prices, { price: { US: 9.99, DE: '8,49', FR: 8.99, UK: 7.5 } }), 'approved')
+    assert.equal(await says(prices, { prices: [{ currency: 'EUR', price: 8.49 }, { currency: 'EUR', price: 8.99 }] }), 'approved')
+    assert.equal(await says(prices, { price: { DE: 8.99 } }), 'other', 'the price of another market')
+    assert.equal(await says(prices, { prices: [{ currency: 'EUR', price: 7.99 }] }), 'other')
+    assert.equal(await says(prices, { listPrice: 19.99 }), 'other')
+    assert.equal(await says(prices, { price: { JP: 900 } }), 'other', 'a market that the approval does not list')
+    assert.equal(await says(prices, { list_price: { US: { minimum: 2.15 } } }), 'approved', 'a limit is not a price')
+  })
+})
+
 describe('one save, then only reads', () => {
   test('wizard: details that KDP does not show are saved once and end as unknown', async () => {
     await withBook({ ignores: ['save-details'] }, async (f) => {
