@@ -133,9 +133,24 @@ const formatFact = (format: string): Fact => ({
   ],
 })
 
+const CURRENCY = new RegExp(`^(?:${MARKET_NAMES.map(([currency]) => currency).join('|')}|(?:US|CA|AU|MX|[CAR])?\\$|\\p{Sc}|zł|kr)|(?:${MARKET_NAMES.map(([currency]) => currency).join('|')}|\\p{Sc}|zł|kr)$`, 'giu')
+/** "1,299.00", "1 299,00", "1.299,00" and "$9.99 USD" as "1299.00" and "9.99". '' when it is no amount for certain, e.g. "9.990". */
 const amount = (text: string): string => {
-  const plain = text.replace(/^[^\d-]+/, '').replace(',', '.')
-  return /^\d+(?:\.\d+)?$/.test(plain) ? Number(plain).toFixed(2) : ''
+  const plain = text.trim().replace(CURRENCY, '').trim().replace(CURRENCY, '').trim().replace(/\s/g, ' ')
+  const decimal = plain.match(/^(\d+)(?:[.,](\d{1,2}))?$/)
+  // One kind of separator between groups of three, another one before the decimals.
+  const grouped = plain.match(/^([1-9]\d{0,2}(?:([ ,.])\d{3})(?:\2\d{3})*)(?:(?!\2)[.,](\d{1,2}))?$/)
+  // A single dot before three digits is a thousand in one country and a decimal in another.
+  if (!decimal && (!grouped || /^\d+\.\d{3}$/.test(plain))) return ''
+  const [whole, cents = ''] = decimal ? [decimal[1], decimal[2]] : [grouped![1].replace(/\D/g, ''), grouped![3]]
+  return Number(`${whole}.${cents || '0'}`).toFixed(2)
+}
+/** The value is meant as an amount and cannot be read as one. Words beside it, like its market or type, are not meant so. */
+const unreadable = ({ key, value }: Field): boolean => {
+  if (!value || amount(value)) return false
+  const name = lastName(key)
+  return /\d/.test(value) ? !/market|country|id$|date$/.test(name)
+    : /(?:price|bid|budget|amount|value|clusive)$/.test(name) || marketOf(key.split('.').pop() ?? '') !== ''
 }
 const isPrice = (key: string): boolean => /price/i.test(key) && !/min|max|cost|royalt|tax|currency|price_?id/i.test(key.replace(/tax_?|vat_?/gi, ''))
 
@@ -161,6 +176,12 @@ const strangePrices = (markets: readonly string[]): Fact => ({
     .map(({ market, value }) => `${market} ${value}`),
 })
 
+/** A price field with something else than an amount in it, whatever market it is for. */
+const unreadablePrices = (prices: ReadonlyArray<readonly [string, string]>): Fact => ({
+  name: 'price', allowed: prices.map(([, price]) => price).filter(Boolean),
+  read: ({ fields }) => fields.filter((field) => isPrice(field.key) && unreadable(field)).map(({ value }) => value),
+})
+
 const named = (name: string, keys: RegExp, allowed: string, clean: (value: string) => string): Fact =>
   ({ name, allowed: [clean(allowed)], read: ({ fields }) => fields.filter(({ key }) => keys.test(lastName(key))).map(({ value }) => clean(value)).filter(Boolean) })
 const plain = (value: string): string => value.replace(/\s+/g, ' ').trim()
@@ -177,9 +198,10 @@ function publishFacts(values: Record<string, unknown>): Fact[] {
   const details = (values.details ?? {}) as Record<string, unknown>
   const listed = Object.entries((pricing.prices ?? {}) as Record<string, string>)
   // A price that the page did not show is in the approval as "not checked".
-  const prices = listed.map(([market, price]) => [market, amount(String(price))] as const).filter(([, price]) => price)
+  // One that cannot be read stays as '': no request agrees with it.
+  const prices = listed.filter(([, price]) => price && price !== 'not checked').map(([market, price]) => [market, amount(String(price))] as const)
   const known = (value: unknown): value is string | boolean => value !== undefined && value !== 'not checked' && !Array.isArray(value)
-  const facts = prices.map(([market, price]) => priceFact(market, price, prices))
+  const facts = [unreadablePrices(prices), ...prices.map(([market, price]) => priceFact(market, price, prices))]
   if (prices.length > 0) facts.push(strangePrices(listed.map(([market]) => market)))
   if (known(pricing.territory)) facts.push(named('territory', /^(?:territory(?:selection)?(?:type)?|worldwiderights)$/, String(pricing.territory), (v) => (v === 'true' ? 'worldwide' : v === 'false' ? 'individual' : v)))
   if (known(pricing.royalty)) facts.push(named('royalty', /^royalty(?:plan|rate)$/, String(pricing.royalty), (v) => v.match(/70|35/)?.[0] ?? v))

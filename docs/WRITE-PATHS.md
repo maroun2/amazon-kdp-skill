@@ -39,6 +39,8 @@ look at the page until the next write of this tool starts:
 - **It names no title, and neither does the address of its page:** it is stopped, and the result says so.
 - **It does not carry an approved price or right:** it passes only when a page loaded for that shows that the
   saved draft has the approved value. Otherwise the request has to carry it.
+- **It has a price that cannot be read as an amount:** it is stopped, like one with another price. Common thousands
+  and decimal forms are read. An empty price field says nothing.
 - **It is redirected in a way that would repeat it at another address (307, 308):** the redirect is not followed.
 
 Before the values are read, the active field is left and the page has to be quiet for a second
@@ -67,7 +69,7 @@ None of this was tried on a live account. Where an assumption is wrong, the acti
 acted on. If the proof is missing, for whatever reason, the result is `outcome_unknown`: HTTP 502,
 exit code 1, and "check the account by hand, do not repeat". Such a write is never sent again by
 itself, and a batch stops there. This holds for draft saves too: one save, then up to three looks at a
-fresh page. A new title counts as created when a fresh page opens it.
+fresh page. A new title counts as created when a fresh page shows its details form with its id.
 
 The command line reports success only when the answer says that the work was done
 (`failureOf()` in `scripts/lib/apiClient.mjs`). A connection lost after a write was sent is
