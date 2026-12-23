@@ -123,7 +123,7 @@ export async function readOpenProject(page: Page): Promise<OpenProject> {
       .filter(i => i.naturalWidth >= 900 || (/aplus|media-amazon|cloudfront/.test(i.src) && i.naturalWidth >= 300))
       .map(i => ({ src: i.src.startsWith('data:') ? i.src : i.src.split(/[?#]/)[0], alt: i.alt }))).catch(() => []))
   }
-  const text = (await deepText(page)).split('\n').filter(line => !(/^[\d,]+$/.test(line) || DATE.test(line) || PROJECT_STATUS.test(line) || ASIN_RE.test(line)))
+  const text = (await deepText(page, true)).split('\n').filter(line => !(/^[\d,]+$/.test(line) || DATE.test(line) || PROJECT_STATUS.test(line) || ASIN_RE.test(line)))
   const sha256 = createHash('sha256').update(JSON.stringify([images, text])).digest('hex')
   return { id, content: { images: images.map(i => ({ file: i.src.startsWith('data:') ? 'inline' : i.src.split('/').pop()!, alt: i.alt })), sha256 } }
 }
@@ -135,7 +135,7 @@ export async function readProject(page: Page, name: string) {
     if (!row.found) throw new CmdError('not_found', `No A+ project named "${name}" (${row.note}).`)
     await row.link.click()
     await fresh.waitForTimeout(9000)
-    return { ...await readOpenProject(fresh), status: row.status, modified: row.modified, row: row.row }
+    return { ...await readOpenProject(fresh), applied: await readApplied(fresh), status: row.status, modified: row.modified, row: row.row }
   })
 }
 
@@ -223,11 +223,43 @@ export async function toggleDisabled(page: Page, text: string): Promise<boolean 
   })
 }
 
-/** Page text including open shadow roots (the A+ pages render their values inside web components). */
-export async function deepText(page: Page): Promise<string> {
+/**
+ * The products a project is applied to, from everything the page holds after "Applied ASINs", also
+ * inside web components and below the visible part. Null when the page does not have that label.
+ * `count` is the number beside the label, the highest one when the label is there twice.
+ */
+export async function readApplied(page: Page): Promise<{ count: number | null; asins: string[] } | null> {
+  const [before, ...sections] = (await deepText(page)).split(/\bApplied ASINs\b/)
+  if (before === undefined || !sections.length) return null
+  const counts = sections.map(text => text.match(/^\s*\(?\s*(\d{1,4})\s*(?:\)|\n|$)/)?.[1]).filter(count => count !== undefined).map(Number)
+  const asins = sections.join(' ').split(/[^A-Z0-9]+/i).filter(word => ASIN_RE.test(word))
+  return { count: counts.length ? Math.max(...counts) : null, asins: [...new Set(asins)] }
+}
+
+/** Why these are not exactly the approved products, or null. A page that shows only a number, or fewer rows than it, proves nothing. */
+export function appliedProblem(applied: Awaited<ReturnType<typeof readApplied>>, wanted: readonly string[]): string | null {
+  if (!applied) return 'the page shows no list "Applied ASINs"'
+  const { count, asins } = applied
+  const other = asins.filter(asin => !wanted.includes(asin))
+  if (other.length) return `the project is also applied to ${other.join(', ')}`
+  if (count === null) return 'the page does not say how many products the project is applied to'
+  if (count !== asins.length) return `the page says ${count} applied products and names ${asins.length}${asins.length ? ` (${asins.join(', ')})` : ''}`
+  const missing = wanted.filter(asin => !asins.includes(asin))
+  return missing.length ? `the project is not applied to ${missing.join(', ')}` : null
+}
+
+/**
+ * Page text including open shadow roots (the A+ pages render their values inside web components).
+ * `contentOnly` leaves out the rows of applied products, which are not part of the content.
+ */
+export async function deepText(page: Page, contentOnly = false): Promise<string> {
   return page.evaluate(`(() => {
     const out = []
+    let applied = false
+    const asin = /\\b(?:B0[A-Z0-9]{8}|\\d{9}[\\dX])\\b/
     const walk = (n) => {
+      if (n.nodeType === 3 && /Applied ASINs/.test(n.textContent)) { applied = true; if (${contentOnly}) return }
+      if (${contentOnly} && applied && n.nodeType === 1 && /^(TR|LI)$|^row$/.test(n.getAttribute('role') === 'row' ? 'row' : n.tagName) && asin.test(n.textContent)) return
       if (n.nodeType === 3) { const t = n.textContent.trim(); if (t) out.push(t); return }
       if (n.nodeType !== 1 && n.nodeType !== 11) return
       if (n.nodeType === 1 && /^(SCRIPT|STYLE|NOSCRIPT)$/.test(n.tagName)) return

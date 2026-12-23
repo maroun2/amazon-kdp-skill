@@ -78,7 +78,12 @@ Exit codes: 0 ok, 1 not done or not proven (see `code`), 2 invalid spec.
   ASIN stops as `draft_not_found`.
 - **Read-only POSTs on the Ads form** (name check, ad preview render) are allow-listed by exact
   path (`READ_ONLY_POSTS` in `scripts/lib/command.ts`); reads and dry runs block all others.
-- **Ad group ids** appear as `A0…` and as plain numbers; both are accepted.
+- **Ad group ids** appear as `A0…` and as plain numbers; both are accepted, but they are not
+  translated. `ads:set-bids` stops when a page or a request names the other form.
+- **Redirects**: Amazon can lead a link to another ad group that looks the same, so the address of
+  the opened page is compared with the one asked for (`wrong_page`).
+- **A+ products**: a project can be applied to more products than the one in the spec. The whole list
+  is read, also below the visible part, and has to be exactly that ASIN (`applied_products`).
 - **Placements**: the campaign Settings tab shows 0; the Bid adjustments tab holds the real
   values, so `ads:status` reads placements there.
 - **Billing, payment or agreement prompts** stop the run; nothing accepts them.

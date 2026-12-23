@@ -4,14 +4,14 @@
  * before "Apply content" and before the last click, and a difference stops the run.
  * Dry run (default): read-only pre-check (project exists, status Draft, module images render);
  * clicks nothing that edits. --confirm: Edit > Next: Apply ASINs > pick the ASIN > Apply content
- * (applied list must be exactly that ASIN) > Next: Review & submit > Submit for approval >
+ * (the whole applied list must be exactly that ASIN; checked again at the last click and afterwards) > Next: Review & submit > Submit for approval >
  * confirm dialog, once (once-ledger). Done only when the project is no longer a draft.
  *   npm run aplus:submit -- spec.json [--confirm] [--out DIR]     spec: { "name", "asin", "modules"? }
  */
 import { type CommandDef, ASIN_RE, CmdError, obj, runCommand, startedAs, specError, str } from '../lib/command.js'
 import { onceStatus } from '../lib/once.js'
 import { bodyText } from '../lib/page.js'
-import { findProject, readOpenProject, readProject, SUBMITTED_STATUS } from './aplus-lib.js'
+import { appliedProblem, findProject, readApplied, readOpenProject, readProject, SUBMITTED_STATUS } from './aplus-lib.js'
 
 type SubmitSpec = { name: string; asin: string; moduleCount: number | null }
 const box = async (l: import('playwright').Locator) => (await l.count()) ? l.first().boundingBox() : null
@@ -42,14 +42,25 @@ export const command: CommandDef<SubmitSpec> = {
     const OPEN = 'Submit for approval (open dialog)', CONFIRM = 'Submit for approval (confirm dialog)'
     await authorize({
       action: 'aplus-submit', titleId: spec.asin, format: 'aplus',
-      values: { project: spec.name, projectId: project.id, lastModified: p.modified, content: project.content },
+      values: { products: [spec.asin], project: spec.name, projectId: project.id, lastModified: p.modified, content: project.content },
     }, ['Apply content', OPEN, CONFIRM])
     if (dryRun) return { name: spec.name, asin: spec.asin, status: p.status, projectId: project.id, content: project.content, wouldClick: ['Apply content', 'Submit for approval'] }
+    const only = (applied: Awaited<ReturnType<typeof readApplied>>, end: string) => {
+      const problem = appliedProblem(applied, [spec.asin])
+      if (problem) throw new CmdError('applied_products', `Approved is ${spec.asin} alone, but ${problem}. ${end}`, applied)
+    }
     const unchanged = async () => {
       const now = await readProject(page, spec.name)
       await page.bringToFront()
       if (now.id !== project.id || !project.id.split('/').every(part => page.url().includes(part))) throw new CmdError('project_changed', `"${spec.name}" is not project ${project.id} any more. Not submitted.`)
       if (now.content.sha256 !== project.content.sha256) throw new CmdError('project_changed', 'The content changed since it was read. Not submitted.')
+      return now
+    }
+    const submittable = async () => {
+      only((await unchanged()).applied, 'Not submitted.')
+      // The review page sends the project. When it lists the products too, they have to agree.
+      const here = await readApplied(page)
+      if (here?.asins.length) only(here, 'Not submitted.')
     }
 
     const edit = await box(page.getByText('Edit', { exact: true }))
@@ -61,19 +72,19 @@ export const command: CommandDef<SubmitSpec> = {
     const sug = await box(page.getByText(new RegExp(`^${spec.asin}\\b`)).last())
     if (!sug) throw new CmdError('asin_not_found', `${spec.asin} not offered in the ASIN search.`)
     await page.mouse.click(sug.x + sug.width / 2, sug.y + sug.height / 2); await page.waitForTimeout(6000)
-    let t = await bodyText(page)
-    const rows = [...new Set(((t.split('Eligible')[1] || '').split('Applied ASINs (')[0].match(/\bB0[A-Z0-9]{8}\b/g) ?? []))]
+    const t = await bodyText(page)
+    const rows = [...new Set(((t.split('Eligible')[1] || '').split('Applied ASINs (')[0].match(/\b(?:B0[A-Z0-9]{8}|\d{9}[\dX])\b/g) ?? []))]
     if (rows.length !== 1 || rows[0] !== spec.asin) throw new CmdError('asin_rows', `Results table is not exactly ${spec.asin}: ${rows.join(', ')}`)
     const cb = page.getByRole('checkbox')
     let ticked = false
     for (let i = 0; i < await cb.count(); i++) { const c = cb.nth(i); if (await c.isVisible()) { await c.check({ force: true }).catch(() => {}); ticked = await c.isChecked(); break } }
     if (!ticked) throw new CmdError('form_changed', 'Could not tick the ASIN row.')
-    await commit('Apply content', page.getByText('Apply content', { exact: true }), /^apply content$/i, { precheck: unchanged })
+    await commit('Apply content', page.getByText('Apply content', { exact: true }), /^apply content$/i, { precheck: async () => { await unchanged() } })
     await page.waitForTimeout(8000)
-    t = await bodyText(page)
-    const applied = [...new Set(((t.split('Applied ASINs (')[1] || '').slice(0, 600).match(/\bB0[A-Z0-9]{8}\b/g) ?? []))]
     await dump('asin-applied')
-    if (applied.length !== 1 || applied[0] !== spec.asin) throw new CmdError('readback_mismatch', `Applied list is not exactly ${spec.asin}: ${applied.join(', ')}. Not submitted.`)
+    let applied = await readApplied(page)
+    for (let look = 0; !applied?.asins.length && look < 5; look++) { await page.waitForTimeout(3000); applied = await readApplied(page) }
+    only(applied, 'Not submitted.')
     await page.getByRole('button', { name: 'Next: Review & submit', exact: true }).click(); await page.waitForTimeout(9000)
     await dump('review')
     const open1 = page.getByText('Submit for approval', { exact: true })
@@ -85,13 +96,14 @@ export const command: CommandDef<SubmitSpec> = {
     let target: import('playwright').Locator | null = null
     for (let i = 0; i < await all.count(); i++) { const bb = await all.nth(i).boundingBox(); if (bb && cancel && Math.abs(bb.y - cancel.y) < 12 && bb.x > cancel.x) target = all.nth(i) }
     if (!target) throw new CmdError('form_changed', 'Confirm button in the submit dialog not found. Not submitted.')
-    await commit(CONFIRM, target, /^submit for approval$/i, { once, byMouse: true, precheck: unchanged })
+    await commit(CONFIRM, target, /^submit for approval$/i, { once, byMouse: true, precheck: submittable })
     await page.waitForTimeout(10_000)
     await dump('after-submit')
     const after = await readProject(page, spec.name)
     log({ after: after.status })
     if (after.id !== project.id || !SUBMITTED_STATUS.test(after.status ?? '')) throw new CmdError('readback_mismatch', `project ${after.id} shows the status ${after.status ?? 'nothing'}`, after.row)
-    return { name: spec.name, asin: spec.asin, projectId: after.id, status: after.status, listRow: after.row, proof: `project ${after.id} shows the status ${after.status}`,
+    only(after.applied, 'It was submitted.')
+    return { name: spec.name, asin: spec.asin, projectId: after.id, status: after.status, listRow: after.row, proof: `project ${after.id} shows the status ${after.status} and is applied to ${spec.asin} alone`,
       next: 'Approval is usually minutes to hours; the product page can take up to 24 h. Check with aplus:preview and listing:check.' }
   },
 }

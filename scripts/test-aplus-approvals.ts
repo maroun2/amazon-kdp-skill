@@ -15,6 +15,8 @@ after(closeAll)
 const png = Buffer.alloc(33)
 png.writeUInt32BE(0x89504e47, 0); png.writeUInt32BE(970, 16); png.writeUInt32BE(600, 20)
 type Project = { name: string; id: string; status: string }
+const products = (asins: string[]) => asins.map((asin) => `<li>${asin}</li>`).join('')
+const titled = (asins: string[]) => asins.map((asin) => `<li><b>${asin}</b> <span>Title of ${asin}</span></li>`).join('')
 const aplusManager = (projects: Project[]) => shell(`
   <button onclick="document.getElementById('a').hidden=false">Start creating A+ content</button>
   <div id="a" hidden><button onclick="document.getElementById('editor').hidden=false">Create Basic A+</button></div>
@@ -33,25 +35,31 @@ const aplusManager = (projects: Project[]) => shell(`
     <button onclick="send('save-aplus')">Save as draft</button></div>`)
 /** An image wide enough to count as a module, drawn here so that nothing is fetched. */
 const picture = (alt: string) => `<img alt="${alt}" width="970" src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="970" height="600"><text>${alt}</text></svg>`)}">`
-const aplusProject = (alts: string[], status = 'Draft') => shell(`<div>Status</div><div>${status}</div>${alts.map(picture).join('')}<button onclick="document.getElementById('asins').hidden=false">Edit</button>
+const aplusProject = (alts: string[], status = 'Draft', applied: string[] = [], list = products, next = ['B0EXAMPLE1']) => shell(`<div>Status</div><div>${status}</div><div>Applied ASINs</div><div>${applied.length}</div><ul>${list(applied)}</ul>${alts.map(picture).join('')}<button onclick="document.getElementById('asins').hidden=false">Edit</button>
   <div id="asins" hidden><button>Next: Apply ASINs</button><input type="text" aria-label="Search for ASINs">
     <p>B0EXAMPLE1 Example Book</p><p>Eligible</p><p>B0EXAMPLE1</p><input type="checkbox">
-    <button onclick="send('apply-asin').then(()=>{document.getElementById('list').textContent='Applied ASINs (1) B0EXAMPLE1'})">Apply content</button>
-    <p id="list">Applied ASINs (0)</p>
+    <button onclick="send('apply-asin').then(()=>{document.getElementById('list').replaceChildren(document.getElementById('next').content.cloneNode(true))})">Apply content</button>
+    <div id="list">Applied ASINs (0)</div>
+    <template id="next">Applied ASINs (${next.length})<ul>${list(next).replaceAll('</li>', ` ${'A very long book title. '.repeat(40)}</li>`)}</ul></template>
     <button>Next: Review &amp; submit</button>
     <button onclick="document.getElementById('dialog').hidden=false">Submit for approval</button></div>
   <div id="dialog" hidden style="position:fixed;top:10px;left:10px;background:#fff"><p>You are submitting your content to Amazon for review</p>
     <button>Cancel</button> <button onclick="send('submit-aplus')">Submit for approval</button></div>`)
 
 /** Content manager with one draft. A submit changes its status unless `stuck`. */
-function account({ name = 'Fixture A+', id = 'EXAMPLEPROJECT01', alts = ['First picture'], stuck = false, twice = false } = {}): Setup {
+function account({ name = 'Fixture A+', id = 'EXAMPLEPROJECT01', alts = ['First picture'], stuck = false, twice = false, also = [] as string[], when = 'apply-asin', list = products } = {}): Setup {
   const project = { name, id, status: 'Draft' }
+  let applied: string[] = []
   return {
     pages: {
       '/aplus/content-manager': () => aplusManager(twice ? [project, { ...project, id: 'EXAMPLEPROJECT99' }] : [project]),
-      [`/${id}/view`]: () => aplusProject(alts, project.status),
+      [`/${id}/view`]: () => aplusProject(alts, project.status, applied, list, ['B0EXAMPLE1', ...(when === 'apply-asin' ? also : [])]),
     },
-    onSend: (name) => { if (name === 'submit-aplus' && !stuck) project.status = 'Submitted' },
+    onSend: (name) => {
+      if (name === 'apply-asin') applied = ['B0EXAMPLE1']
+      if (name === when) applied = [...applied, ...also]
+      if (name === 'submit-aplus' && !stuck) project.status = 'Submitted'
+    },
   }
 }
 
@@ -79,7 +87,7 @@ describe('A+ commands', { concurrency: 2 }, () => {
   })
   const submit = { name: 'Fixture A+', asin: 'B0EXAMPLE1' }
   test('aplus:submit: the first click that opens the dialog is covered too', async () => {
-    const live = await proves(aplusSubmit, submit, () => account(), ['apply-asin', 'submit-aplus'], { shows: /aplus-submit B0EXAMPLE1 \(aplus\)[\s\S]*Fixture A\+/ })
+    const live = await proves(aplusSubmit, submit, () => account({ list: titled }), ['apply-asin', 'submit-aplus'], { shows: /aplus-submit B0EXAMPLE1 \(aplus\)[\s\S]*Fixture A\+/ })
     assert.equal(live.committed.length, 3)
     assert.equal(live.result.status, 'Submitted')
   })
@@ -110,6 +118,37 @@ describe('A+ commands', { concurrency: 2 }, () => {
     const live = await approvedRun(aplusSubmit, { ...submit, name }, setup)
     assertUnknown(live, ['apply-asin'])
     assert.match(live.error.message, /content changed/)
+  })
+  test('aplus:submit: a second product of the project stops it, wherever the page shows it', async () => {
+    const inside = (asins: string[]) => products(asins.slice(0, 1)) + asins.slice(1).map((asin) => `<li><template shadowrootmode="open">${asin}</template></li>`).join('')
+    const cases: Array<[string, Parameters<typeof account>[0], RegExp]> = [
+      ['far down', { also: ['B0EXAMPLE2'] }, /also applied to B0EXAMPLE2/],
+      ['paperback', { also: ['0000000000'] }, /also applied to 0000000000/],
+      ['only counted', { also: ['B0EXAMPLE2'], list: (asins) => products(asins.slice(0, 1)) }, /says 2 applied products and names 1/],
+      ['web component', { also: ['B0EXAMPLE2'], list: inside }, /also applied to B0EXAMPLE2|says 2 applied/],
+    ]
+    for (const [i, [what, over, why]] of cases.entries()) {
+      const name = `Two products ${i}`
+      const live = await approvedRun(aplusSubmit, { ...submit, name }, account({ name, id: `EXAMPLEPROJECT1${i}`, ...over }))
+      assert.deepEqual(live.writes, ['apply-asin'], what)
+      assert.match(live.error?.message ?? '', why, what)
+    }
+  })
+  test('aplus:submit: a second product that appears before the last click, or only afterwards, is seen on a fresh page', async () => {
+    const late = account({ name: 'Late product', id: 'EXAMPLEPROJECT21', also: ['B0EXAMPLE2'], when: 'none' })
+    const view = late.pages['/EXAMPLEPROJECT21/view'] as () => string
+    let applied = false
+    const { onSend } = late
+    late.onSend = (name, body) => { applied ||= name === 'apply-asin'; onSend!(name, body) }
+    // The wizard shows one product; the project, opened again, has two.
+    late.pages['/EXAMPLEPROJECT21/view'] = () => (applied ? view().replace('<div>1</div><ul>', `<div>2</div><ul>${products(['B0EXAMPLE2'])}`) : view())
+    const stopped = await approvedRun(aplusSubmit, { ...submit, name: 'Late product' }, late)
+    assert.deepEqual(stopped.writes, ['apply-asin'], String(stopped.error?.stack))
+    assert.match(stopped.error?.message ?? '', /also applied to B0EXAMPLE2/)
+
+    const after = await approvedRun(aplusSubmit, { ...submit, name: 'Afterwards' }, account({ name: 'Afterwards', id: 'EXAMPLEPROJECT22', also: ['B0EXAMPLE2'], when: 'submit-aplus' }))
+    assertUnknown(after, ['apply-asin', 'submit-aplus'])
+    assert.match(after.error.message, /also applied to B0EXAMPLE2/)
   })
   test('aplus:submit: a project that is still a draft afterwards is an unknown outcome', async () => {
     assertUnknown(await approvedRun(aplusSubmit, { ...submit, name: 'Stuck A+' }, account({ name: 'Stuck A+', id: 'EXAMPLEPROJECT07', stuck: true })), ['apply-asin', 'submit-aplus'])
