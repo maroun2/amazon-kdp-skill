@@ -1,21 +1,96 @@
-import type { Page } from 'playwright'
-import { KdpAuthError, KdpClientError } from './kdpClient.js'
-import { kdpGoto } from './kdpHttp.js'
+import type { Locator, Page } from 'playwright'
+import { type ApprovalIntent, peekApproval } from './approvals.js'
+import { type FormatStatus, readFormatStatus, waitForFormatStatus, walkBookshelf } from './bookState.js'
+import { KdpClientError } from './kdpClient.js'
 import { withKdpPage } from './kdpMetadata.js'
 import type { KdpBookFormat } from './metadataStore.js'
+import { confirmIrreversible, pressIrreversible, proveOutcome, requireDraftAccess } from './writeGate.js'
 
-const BOOKSHELF_URL = 'https://kdp.amazon.com/en_US/bookshelf'
+type Action = 'unpublish' | 'delete' | 'archive'
 
+/** success is true only when the Bookshelf showed the change. An unproven one throws OutcomeUnknownError. */
 export type KdpTitleActionResult = {
   titleId: string
   format: KdpBookFormat
-  action: 'unpublish' | 'delete' | 'archive'
+  action: Action
   success: boolean
   errors: string[]
 }
 
-async function findTitleRow(page: Page, titleId: string) {
-  return page.locator(`tr[id="${titleId}"], tr:has(a[href*="${titleId}"])`).first()
+const intentFor = (action: Action, titleId: string, format: KdpBookFormat): ApprovalIntent =>
+  ({ action, titleId, format, values: {} })
+
+/** Stopped before any click. */
+const failed = (action: Action, titleId: string, format: KdpBookFormat, message: string): KdpTitleActionResult =>
+  ({ titleId, format, action, success: false, errors: [message] })
+
+/** Buttons that finish the action, looked for inside the open dialog only. */
+const CONFIRM_LABEL: Record<Action, RegExp> = {
+  unpublish: /^(?:ok|yes|confirm|unpublish(?: (?:paperback|hardcover|e-?book))?)$/i,
+  delete: /^(?:ok|yes|confirm|delete(?: (?:paperback|hardcover|e-?book|title))?)$/i,
+  archive: /^(?:ok|yes|confirm|archive(?: title)?)$/i,
+}
+const DIALOG = '[role=dialog]:visible, [role=alertdialog]:visible, .a-popover:visible, .a-modal:visible'
+
+/** The Bookshelf row(s) carrying this title's id. A row found only by link must be unique. */
+async function findTitleRow(page: Page, titleId: string): Promise<Locator> {
+  if (!(await walkBookshelf(page, titleId)).found) {
+    throw new KdpClientError(`${titleId} was not found on the Bookshelf. Nothing was clicked.`)
+  }
+  const byId = page.locator(`tr[id="${titleId}"]`)
+  if ((await byId.count()) > 0) return byId
+  const row = page.locator(`tr:has(a[href*="/${titleId}/"])`)
+  const count = await row.count()
+  if (count !== 1) {
+    throw new KdpClientError(`Expected one Bookshelf row for ${titleId}, found ${count}. Nothing was clicked.`)
+  }
+  return row
+}
+
+/** Click, confirm in the dialog this click opened, then read the Bookshelf until it shows the change. */
+async function pressAndProve(
+  page: Page, intent: ApprovalIntent, control: Locator, label: RegExp,
+  accept: (now: FormatStatus) => boolean, wanted: string,
+): Promise<KdpTitleActionResult> {
+  const action = intent.action as Action
+  const format = intent.format as KdpBookFormat
+  const { titleId } = intent
+  const inDialog = page.locator(DIALOG).getByRole('button', { name: CONFIRM_LABEL[action] })
+  const grant = await pressIrreversible(page, intent, {
+    control,
+    label,
+    confirm: {
+      control: action === 'delete' ? page.locator('#delete-title-ok-announce').or(inDialog) : inDialog,
+      label: CONFIRM_LABEL[action],
+    },
+  })
+  await proveOutcome(`${action} ${titleId} (${format})`, async () => {
+    await confirmIrreversible(page, grant)
+    await page.waitForLoadState('networkidle', { timeout: 60_000 }).catch(() => {})
+    await page.waitForTimeout(3000)
+    await waitForFormatStatus(page, titleId, format, accept, wanted)
+  }, page)
+  return { titleId, format, action, success: true, errors: [] }
+}
+
+/**
+ * A missing title proves something only when the whole list was read and still has
+ * every other title that was there before.
+ */
+const goneFrom = (before: Set<string>, titleId: string) => ({ onShelf, shelf }: FormatStatus): boolean =>
+  !onShelf && shelf.complete && [...before].every((id) => id === titleId || shelf.ids.has(id))
+
+/** All title ids on the Bookshelf now. Walks the whole list, because no title has this id. */
+async function allTitles(page: Page): Promise<Set<string>> {
+  const { ids, complete } = await walkBookshelf(page, '0000000000')
+  if (!complete) throw new KdpClientError('The Bookshelf could not be read to its end, so the result could not be checked. Nothing was clicked.')
+  return ids
+}
+
+const UNPUBLISH_LABEL: Record<KdpBookFormat, RegExp> = {
+  kindle: /^Unpublish eBook$/i,
+  hardcover: /^Unpublish hardcover$/i,
+  paperback: /^Unpublish paperback$/i,
 }
 
 export async function unpublishTitleOnPage(
@@ -23,49 +98,18 @@ export async function unpublishTitleOnPage(
   titleId: string,
   format: KdpBookFormat,
 ): Promise<KdpTitleActionResult> {
-  await kdpGoto(page, BOOKSHELF_URL, { waitUntil: 'networkidle', timeout: 120_000 })
-  if (page.url().toLowerCase().includes('signin')) throw new KdpAuthError()
+  requireDraftAccess(page, 'unpublish a title')
+  const intent = intentFor('unpublish', titleId, format)
+  await peekApproval(intent)
+  const label = UNPUBLISH_LABEL[format]
+  const link = (await findTitleRow(page, titleId)).getByText(label)
+  if (!(await isShown(link))) await openFormatActionsPopover(page, titleId)
+  if (!(await isShown(link))) return failed('unpublish', titleId, format, `Could not find ${label} in the row of ${titleId}.`)
 
-  const label =
-    format === 'kindle'
-      ? 'Unpublish eBook'
-      : format === 'hardcover'
-        ? 'Unpublish hardcover'
-        : 'Unpublish paperback'
-
-  const row = await findTitleRow(page, titleId)
-  const link = row.getByText(label, { exact: true })
-  const clicked = await link.click({ timeout: 10_000, force: true }).then(() => true).catch(() => false)
-
-  if (!clicked) {
-    return {
-      titleId,
-      format,
-      action: 'unpublish',
-      success: false,
-      errors: [`Could not find "${label}" on Bookshelf.`],
-    }
-  }
-
-  await page.waitForTimeout(2000)
-  const confirm = page.getByRole('button', { name: /confirm|unpublish|yes/i }).first()
-  if (await confirm.isVisible({ timeout: 5000 }).catch(() => false)) {
-    await confirm.click({ timeout: 10_000 })
-    await page.waitForLoadState('networkidle', { timeout: 60_000 }).catch(() => {})
-  }
-
-  return { titleId, format, action: 'unpublish', success: true, errors: [] }
+  return pressAndProve(page, intent, link, label, (now) => now.status === 'unpublished', 'the status "Unpublished"')
 }
 
-async function expandTitleRow(page: Page, titleId: string): Promise<void> {
-  const manage = page.locator(
-    `#zme-indie-bookshelf-dual-itemset-itemset-actions-column-itemset-actions-${titleId}`,
-  )
-  if (await manage.isVisible({ timeout: 3000 }).catch(() => false)) {
-    await manage.click({ timeout: 10_000 })
-    await page.waitForTimeout(1500)
-  }
-}
+const isShown = (locator: Locator): Promise<boolean> => locator.first().isVisible().catch(() => false)
 
 /**
  * Format-level actions (Delete Paperback, Download manuscript, …) live in an
@@ -83,7 +127,7 @@ async function openFormatActionsPopover(page: Page, titleId: string): Promise<bo
   }
   // Fallback: any visible popover trigger inside the row's actions cell.
   const cellTriggers = page.locator(
-    `td#${titleId}-actions span.a-declarative[data-action="a-popover"] a.a-popover-trigger`,
+    `td[id="${titleId}-actions"] span.a-declarative[data-action="a-popover"] a.a-popover-trigger`,
   )
   const count = await cellTriggers.count().catch(() => 0)
   for (let i = 0; i < count; i++) {
@@ -97,8 +141,13 @@ async function openFormatActionsPopover(page: Page, titleId: string): Promise<bo
   return false
 }
 
-function formatDeletePrefix(format: KdpBookFormat): string {
-  return format === 'kindle' ? 'kindle_delete' : format === 'hardcover' ? 'hardcover_delete' : 'print_delete'
+const DELETE_PREFIX: Record<KdpBookFormat, string> = {
+  kindle: 'kindle_delete', hardcover: 'hardcover_delete', paperback: 'print_delete',
+}
+const DELETE_LABEL: Record<KdpBookFormat, RegExp> = {
+  kindle: /^delete (?:kindle )?(?:e-?book|title|draft)$/i,
+  hardcover: /^delete (?:hardcover|title|draft)$/i,
+  paperback: /^delete (?:paperback|title|draft)$/i,
 }
 
 export async function deleteTitleOnPage(
@@ -106,100 +155,26 @@ export async function deleteTitleOnPage(
   titleId: string,
   format: KdpBookFormat,
 ): Promise<KdpTitleActionResult> {
-  await kdpGoto(page, BOOKSHELF_URL, { waitUntil: 'networkidle', timeout: 120_000 })
-  if (page.url().toLowerCase().includes('signin')) throw new KdpAuthError()
-
+  requireDraftAccess(page, 'delete a title')
+  const intent = intentFor('delete', titleId, format)
+  await peekApproval(intent)
+  const before = await allTitles(page)
+  const { shown } = await readFormatStatus(page, titleId, format)
   const row = await findTitleRow(page, titleId)
-  if ((await row.count()) === 0) {
-    return {
-      titleId,
-      format,
-      action: 'delete',
-      success: false,
-      errors: [`Title ${titleId} not found on Bookshelf.`],
-    }
-  }
-
-  const prefix = formatDeletePrefix(format)
+  const prefix = DELETE_PREFIX[format]
 
   // Delete links are hidden inside the row's "other actions" ellipsis popover.
   await openFormatActionsPopover(page, titleId)
+  // KDP may render the popover outside the row. Such a link counts only when its
+  // own id names this title; an open popover of another book must not match.
+  const link = row.locator(`a[id^="${prefix}-"]:visible`)
+    .or(page.locator(`a[id^="${prefix}-"][id*="${titleId}"]:visible`))
+  if (!(await isShown(link))) return failed('delete', titleId, format, `Could not find the delete action of ${titleId} on the Bookshelf.`)
 
-  let deleteLink = row.locator(`a[id^="${prefix}-"]:visible`).first()
-  if ((await deleteLink.count()) === 0) {
-    // Popover content may be teleported outside the row element.
-    deleteLink = page.locator(`a[id^="${prefix}-"]:visible`).first()
-  }
-
-  let clicked = false
-  if ((await deleteLink.count()) > 0) {
-    clicked = await deleteLink
-      .click({ timeout: 10_000 })
-      .then(() => true)
-      .catch(() => false)
-  }
-
-  if (!clicked) {
-    // Last resort: JS-click the link inside the row (may be a no-op if KDP
-    // requires the popover flow — verification below catches that).
-    clicked = await page
-      .evaluate(
-        ({ id, pfx }) => {
-          const rows = document.querySelectorAll(`tr#${id}`)
-          for (const rowEl of rows) {
-            const link = rowEl.querySelector(`a[id^="${pfx}-"]`) as HTMLElement | null
-            if (link) {
-              link.click()
-              return true
-            }
-          }
-          return false
-        },
-        { id: titleId, pfx: prefix },
-      )
-      .catch(() => false)
-  }
-
-  if (!clicked) {
-    return {
-      titleId,
-      format,
-      action: 'delete',
-      success: false,
-      errors: ['Could not find delete action on Bookshelf.'],
-    }
-  }
-
-  await page.waitForTimeout(2000)
-  // KDP shows an "Are you sure?" modal whose confirm button is "#delete-title-ok-announce" (label "OK").
-  const confirm = page
-    .locator('#delete-title-ok-announce:visible')
-    .or(page.locator('[role=dialog]:visible, .a-popover:visible').getByRole('button', { name: /^(OK|Delete|Confirm|Yes)$/i }))
-    .first()
-  if (await confirm.isVisible({ timeout: 5000 }).catch(() => false)) {
-    await confirm.click({ timeout: 10_000 })
-    await page.waitForLoadState('networkidle', { timeout: 60_000 }).catch(() => {})
-  }
-
-  // Verify the format row is actually gone instead of blindly reporting success.
-  await page.waitForTimeout(3000)
-  await kdpGoto(page, BOOKSHELF_URL, { waitUntil: 'networkidle', timeout: 120_000 })
-  const stillThere = await page
-    .locator(`tr[id="${titleId}"] a[id^="${prefix}-"]`)
-    .count()
-    .then((c) => c > 0)
-    .catch(() => false)
-  if (stillThere) {
-    return {
-      titleId,
-      format,
-      action: 'delete',
-      success: false,
-      errors: ['Delete was clicked but the title is still on the Bookshelf. It may require manual deletion.'],
-    }
-  }
-
-  return { titleId, format, action: 'delete', success: true, errors: [] }
+  const gone = goneFrom(before, titleId)
+  // The row stays when the title has another format. Then this format must be gone from it.
+  return pressAndProve(page, intent, link, DELETE_LABEL[format],
+    (now) => gone(now) || (shown && !now.shown && now.others.length > 0), 'the title to be gone')
 }
 
 export async function archiveTitleOnPage(
@@ -207,50 +182,31 @@ export async function archiveTitleOnPage(
   titleId: string,
   format: KdpBookFormat,
 ): Promise<KdpTitleActionResult> {
-  await kdpGoto(page, BOOKSHELF_URL, { waitUntil: 'networkidle', timeout: 120_000 })
-  const row = await findTitleRow(page, titleId)
-  const clicked = await row
-    .getByText('Archive title', { exact: true })
-    .click({ timeout: 10_000, force: true })
-    .then(() => true)
-    .catch(() => false)
+  requireDraftAccess(page, 'archive a title')
+  const intent = intentFor('archive', titleId, format)
+  await peekApproval(intent)
+  const before = await allTitles(page)
+  const label = /^Archive title$/i
+  const link = (await findTitleRow(page, titleId)).getByText(label)
+  if (!(await isShown(link))) return failed('archive', titleId, format, `Could not find "Archive title" in the row of ${titleId}.`)
 
-  if (!clicked) {
-    return {
-      titleId,
-      format,
-      action: 'archive',
-      success: false,
-      errors: ['Could not find Archive title on Bookshelf.'],
-    }
-  }
-
-  await page.waitForTimeout(2000)
-  const confirm = page.getByRole('button', { name: /archive|confirm|yes/i }).first()
-  if (await confirm.isVisible({ timeout: 5000 }).catch(() => false)) {
-    await confirm.click({ timeout: 10_000 })
-  }
-
-  return { titleId, format, action: 'archive', success: true, errors: [] }
+  return pressAndProve(page, intent, link, label, goneFrom(before, titleId), 'the title to be gone')
 }
 
-export async function unpublishTitle(
+/** Fail before a browser opens when there is no approval; the click checks again. */
+async function runTitleAction(
+  action: Action,
   titleId: string,
   format: KdpBookFormat,
+  onPage: typeof deleteTitleOnPage,
 ): Promise<KdpTitleActionResult> {
-  return withKdpPage((page) => unpublishTitleOnPage(page, titleId, format))
+  await peekApproval(intentFor(action, titleId, format))
+  return withKdpPage((page) => onPage(page, titleId, format), { access: 'draft' })
 }
 
-export async function deleteTitle(
-  titleId: string,
-  format: KdpBookFormat,
-): Promise<KdpTitleActionResult> {
-  return withKdpPage((page) => deleteTitleOnPage(page, titleId, format))
-}
-
-export async function archiveTitle(
-  titleId: string,
-  format: KdpBookFormat,
-): Promise<KdpTitleActionResult> {
-  return withKdpPage((page) => archiveTitleOnPage(page, titleId, format))
-}
+export const unpublishTitle = (titleId: string, format: KdpBookFormat) =>
+  runTitleAction('unpublish', titleId, format, unpublishTitleOnPage)
+export const deleteTitle = (titleId: string, format: KdpBookFormat) =>
+  runTitleAction('delete', titleId, format, deleteTitleOnPage)
+export const archiveTitle = (titleId: string, format: KdpBookFormat) =>
+  runTitleAction('archive', titleId, format, archiveTitleOnPage)

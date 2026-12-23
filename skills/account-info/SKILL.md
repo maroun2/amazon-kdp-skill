@@ -12,7 +12,7 @@ disable-model-invocation: true
 
 ```bash
 npm run account:info
-curl http://localhost:3001/api/kdp/account
+npm run account:info
 ```
 
 Returns: `accountCreationDate`, `catalogSize`, `vendorCode`, `reportingExperience`.
@@ -21,7 +21,7 @@ Returns: `accountCreationDate`, `catalogSize`, `vendorCode`, `reportingExperienc
 
 ```bash
 npm run catalog:get
-curl http://localhost:3001/api/kdp/catalog
+npm run api -- GET /api/kdp/catalog
 ```
 
 Returns titles from `kdpreports` with print/digital/hardcover ASINs, ISBN, cover URL, publish dates.

@@ -18,8 +18,11 @@ Orchestrates the KDP title-setup flow in **one browser session**:
 ## Safety
 
 - **Default is dry-run** — fills forms without saving.
-- Live saves require `"dryRun": false` in the JSON **and** `--live` on the CLI.
+- Live saves need `--live`. `"dryRun": true` in the file keeps it a dry run, also with `--live`.
 - **Never set `"publish": true`** unless the user explicitly asks to go live.
+- `"publish": true` also needs an approval for the draft as saved on KDP, and `pricing.listPriceUsd`.
+  See the write rules in the main [SKILL.md](../../SKILL.md).
+- A new title cannot be created and published in one run. Create the draft, then publish by `titleId`.
 
 ## Full paperback upload from KDPUploader.xlsx
 
@@ -46,7 +49,7 @@ npm run publish:book -- output/Book_Two.publish.json --live
 
 Each `publish:book --live` opens a headed browser session and may take several minutes. Running them in parallel causes timeouts and session conflicts.
 
-**Error recovery:** If KDP shows blockers (modals, release date, preview required, etc.), the server retries with automatic recoveries and saves what worked to `.kdp-session/recovery-learnings.json`. Check `recoveryLog` in the publish API response.
+**Error recovery:** If KDP shows blockers (modals, release date, etc.), the server retries with automatic recoveries and saves what worked to `.kdp-session/recovery-learnings.json`. Check `recoveryLog` in the publish API response.
 
 ## Dry run (new paperback draft)
 
@@ -60,7 +63,22 @@ npm run publish:book -- examples/publish-book.example.json
 npm run publish:book -- my-book.json --live
 ```
 
-Set in JSON: `"dryRun": false`, `"publish": false`.
+Set in JSON: `"publish": false`.
+
+## Publish
+
+```bash
+npm run publish:book -- my-book.json          # "publish": true; lists what is not saved yet
+npm run publish:book -- my-book.json --live   # saves it, then stops with a summary and a code
+npm run approve -- CODE                       # only after the user agreed to that summary
+npm run publish:book -- my-book.json --live   # publishes, without saving again
+```
+
+If nothing is left to save, the dry run prints the code and the first live run is not needed. New
+print files need one round more: the first code is for the proof, the second for publishing.
+
+`"published": true` and exit code 0 mean that the Bookshelf shows it. `outcome_unknown` means the
+click may have gone through: tell the user to check the account by hand, and do not repeat.
 
 ## Category formats
 
@@ -72,7 +90,13 @@ Set in JSON: `"dryRun": false`, `"publish": false`.
 { "path": ["Children's Books", "Humor"] }
 ```
 
-Up to 3 categories. Set `"isAdultContent": false` in `details` before categories.
+Up to 3 categories. KDP asks about adult content first: set `isAdultContent` in `details`. A category
+that KDP does not have stops the run.
+
+## Print settings
+
+`content.printSettings` changes only what it names. `assignFreeIsbn: true` needs its own approval.
+Without it, a book that has no ISBN keeps none.
 
 ## Existing title (skip create)
 
@@ -91,16 +115,17 @@ Up to 3 categories. Set `"isAdultContent": false` in `details` before categories
 | Method | Path | Body |
 |--------|------|------|
 | POST | `/api/kdp/publish` | Full wizard spec (see example JSON) |
-| POST | `/api/kdp/titles/create` | `{ "format": "paperback" }` |
-| POST | `/api/kdp/categories/update` | `{ titleId, format, categories, isAdultContent? }` |
-| POST | `/api/kdp/titles/unpublish` | `{ titleId, format }` |
-| POST | `/api/kdp/titles/delete` | `{ titleId, format }` — drafts only |
-| POST | `/api/kdp/titles/archive` | `{ titleId, format }` |
+| POST | `/api/kdp/titles/create` | `{ "format": "paperback", "dryRun": false }` |
+| POST | `/api/kdp/categories/update` | `{ titleId, format, categories, isAdultContent?, dryRun? }` |
+| POST | `/api/kdp/titles/unpublish` | `{ titleId, format }` — needs approval |
+| POST | `/api/kdp/titles/delete` | `{ titleId, format }` — drafts only, needs approval |
+| POST | `/api/kdp/titles/archive` | `{ titleId, format }` — needs approval |
 
 ## CLI helpers
 
 ```bash
 npm run publish:book -- spec.json          # dry-run
-npm run title:create -- paperback         # open create flow only
-npm run title:delete -- TITLE_ID paperback
+npm run title:create -- paperback --live   # create an empty draft
+npm run title:delete -- TITLE_ID paperback # refused until approved; also title:unpublish, title:archive
+npm run approve-proof -- TITLE_ID paperback INTERIOR.pdf COVER.pdf # uploads both again, then approves the proof; needs approval
 ```

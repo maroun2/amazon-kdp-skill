@@ -1,6 +1,11 @@
 # KDP Sync Server API
 
-Base URL: `http://localhost:3001` (configurable via `KDP_API_URL`)
+Base URL: `http://127.0.0.1:3001` (configurable via `KDP_API_URL`)
+
+Every request needs the API token. The npm scripts send it. For any other endpoint use
+`npm run api -- METHOD PATH [JSON | file | -]`. See [docs/SECURITY-HARDENING.md](../docs/SECURITY-HARDENING.md#api-token).
+
+`dryRun` is `true` unless the request says exactly `false`.
 
 **Agents:** For multiple books, call single-book endpoints one at a time and wait for each response. Do not use `/batch` routes or parallel requests for write operations (see `SKILL.md` → Sequential operations).
 
@@ -86,12 +91,12 @@ Base URL: `http://localhost:3001` (configurable via `KDP_API_URL`)
 
 ## Publish lifecycle
 
-| POST | `/api/kdp/titles/create` | `{ format }` → opens create flow, returns `{ titleId, url }` |
-| POST | `/api/kdp/categories/update` | `{ titleId, format, categories, isAdultContent? }` |
-| POST | `/api/kdp/publish` | Full wizard — see `examples/publish-book.example.json` |
-| POST | `/api/kdp/titles/unpublish` | `{ titleId, format }` |
-| POST | `/api/kdp/titles/delete` | `{ titleId, format }` — drafts |
-| POST | `/api/kdp/titles/archive` | `{ titleId, format }` |
+| POST | `/api/kdp/titles/create` | `{ format, dryRun? }` → creates an empty draft, returns `{ titleId, url }` |
+| POST | `/api/kdp/categories/update` | `{ titleId, format, categories, isAdultContent?, dryRun? }` |
+| POST | `/api/kdp/publish` | Full wizard — see `examples/publish-book.example.json`. `publish: true` needs an approval |
+| POST | `/api/kdp/titles/unpublish` | `{ titleId, format }` — needs an approval |
+| POST | `/api/kdp/titles/delete` | `{ titleId, format }` — drafts, needs an approval |
+| POST | `/api/kdp/titles/archive` | `{ titleId, format }` — needs an approval |
 
 ### publish body (abbreviated)
 
@@ -117,6 +122,12 @@ Base URL: `http://localhost:3001` (configurable via `KDP_API_URL`)
 
 | HTTP | code | Meaning |
 |------|------|---------|
-| 401 | auth | Session expired |
+| 401 | unauthorized | API token missing or wrong |
+| 401 | auth_required | Amazon session missing or expired |
+| 403 | approval_required | Needs an approval; the body has `approvalCode`, `summary` and `remedy` |
+| 403 | forbidden_origin, forbidden_host | Request came from a web page or under a foreign host name |
+| 409 | draft_save_unavailable | The page offers only "Save and Publish"; nothing was saved |
+| 409 | write_blocked | A write was tried in a dry run or past the write gate; nothing was sent |
+| 502 | outcome_unknown | Something was sent to Amazon and nothing proves what it did. Check the account by hand, do not repeat |
 | 502 | kdp | KDP page/API error |
 | 400 | validation | Bad request body |

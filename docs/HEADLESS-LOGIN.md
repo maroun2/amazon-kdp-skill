@@ -211,7 +211,10 @@ never proves authentication. No campaigns or account settings are changed.
 
 Normal redirects and client-side SSO get time to settle. Persistent sign-in, MFA or
 CAPTCHA needs human input. Parser, network and unrecognized-dashboard errors preserve
-saved state and do not request another login. Never automate CAPTCHA or MFA.
+saved state and do not request another login. For Ads, only the sign-in or challenge page, or an
+account API answer of 401 or a redirect to sign-in, counts as signed out. Every other answer is
+`probe_failed`: nothing is known about the session, so try again later. The whole check takes at
+most about 85 seconds. Never automate CAPTCHA or MFA.
 
 Remote login first tries saved state. Successful silent recovery returns
 `{"status":"already_connected","service":"ads"}` without a desktop URL, including

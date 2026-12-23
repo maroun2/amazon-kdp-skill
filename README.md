@@ -43,11 +43,21 @@ Then ask your agent things like:
 | **Analysis** | Keyword gaps, missing categories, duplicate keywords |
 | **Updates** | Title, subtitle, description, keywords, author, categories |
 | **Pricing** | List price, territory prices, KDP Select, royalty plan |
-| **Content** | Upload interior/cover PDFs, assign free ISBN |
+| **Content** | Upload interior/cover PDFs, assign free ISBN (needs approval) |
 | **Publishing** | Create draft, run full wizard, publish (dry-run by default) |
+| **Ads, Kindle, A+** | Campaign status, drafts, launch and bids; Kindle content, prices and publish; A+ drafts. See [docs/COMMANDS.md](docs/COMMANDS.md) |
 | **Account** | Catalog size, vendor code, title/ASIN listing |
 
-Write operations default to **dry-run** — the agent verifies before pushing live changes.
+Changes are a **dry run** unless you ask for a live one. Anything that affects a live book also needs your approval:
+
+```bash
+npm run publish:book -- book.json          # dry run; saves nothing
+npm run publish:book -- book.json --live   # saves the draft, shows what would go live and prints a code
+npm run approve -- K7M2QX                  # you agree to exactly that
+npm run publish:book -- book.json --live   # publishes, once
+```
+
+In a chat, the agent shows you the summary, you say yes, and it runs the approve command.
 
 **Multiple books:** The agent processes one title at a time (separate publish/update calls, no batch scripts or parallel browser sessions). See `SKILL.md` → Sequential operations.
 
@@ -62,7 +72,7 @@ You  →  Agent (Cursor / Claude)  →  npm scripts / REST API  →  Playwright 
 ```
 
 - **Setup:** The skill installs dependencies, starts the local server, and manages the session
-- **Server:** Express on `http://localhost:3001`
+- **Server:** Express on `http://127.0.0.1:3001`, token required (created automatically)
 - **Throttling:** random **4-10s** delay before every KDP request — `KDP_REQUEST_DELAY_MIN_MS` / `KDP_REQUEST_DELAY_MAX_MS` in `.env`
 - **Browser:** no Chromium is downloaded on install; an existing one is located at launch — see [docs/RESOURCES.md](docs/RESOURCES.md)
 - **Cache:** scraped metadata stored in the session dir
@@ -126,7 +136,12 @@ Check `references/troubleshooting.md` before reporting browser automation failur
 - Session cookies live **outside the repo** by default (`~/.config/amazon-kdp-skill/`, dir 0700, file 0600). Never commit them, wherever they are — `.kdp-session/` and `*storage_state*.json` are gitignored
 - **Never commit** `.env`, downloaded `.xlsx` files, or `output/`
 - All automation is local; no data is sent to third parties
-- This fork carries a security audit of the upstream code: [AUDIT.md](AUDIT.md). Read the HIGH findings before pointing it at a live account — the control server is unauthenticated and publish/delete have no code-enforced approval gate
+- **Approvals:** publishing, unpublishing, deleting, archiving and approving a print proof are refused until you approve exactly that action, book and set of values. An approval works once and expires. The check sits at the click itself, so no script or endpoint can skip it
+- **Dry runs cannot write:** they get a browser that blocks every write request
+- **Draft saves cannot publish:** if KDP offers only "Save and Publish", the tool stops
+- **Local server:** listens on this machine only and needs a token, which it creates for you (`~/.config/amazon-kdp-skill/api-token`, 0600). From another machine use an SSH tunnel
+
+Details, limits and remote use: [docs/SECURITY-HARDENING.md](docs/SECURITY-HARDENING.md). All write paths and their checks: [docs/WRITE-PATHS.md](docs/WRITE-PATHS.md). Security audit of the upstream code: [AUDIT.md](AUDIT.md).
 
 ## Repo layout
 
@@ -138,7 +153,7 @@ amazon-kdp-skill/
 ├── lib/               # Royalty xlsx parser
 ├── scripts/           # CLI wrappers
 ├── references/        # API docs + troubleshooting
-├── docs/              # Headless login + resource footprint
+├── docs/              # Security, headless login, resource footprint
 ├── AUDIT.md           # Security audit of this codebase
 └── examples/          # Sample publish/update specs
 ```

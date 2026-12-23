@@ -56,21 +56,3 @@ export async function kdpFetchText(
   const res = await page.request.get(url)
   return { ok: res.ok(), status: res.status(), text: await res.text() }
 }
-
-/** Rate-limited JSON POST via Playwright request context. */
-export async function kdpFetchJsonPost<T>(
-  page: Page,
-  url: string,
-  body: unknown,
-): Promise<{ ok: boolean; status: number; data: T | null }> {
-  await kdpThrottle()
-  const res = await page.request.post(url, {
-    headers: { 'Content-Type': 'application/json' },
-    data: body,
-  })
-  try {
-    return { ok: res.ok(), status: res.status(), data: (await res.json()) as T }
-  } catch {
-    return { ok: res.ok(), status: res.status(), data: null }
-  }
-}

@@ -36,14 +36,14 @@ npm run metadata:get -- --title "Coffee" --format paperback
 
 ```bash
 npm run sync:book -- TITLE_ID paperback
-curl -X POST http://localhost:3001/api/kdp/metadata/sync/TITLE_ID/paperback
+npm run api -- POST /api/kdp/metadata/sync/TITLE_ID/paperback
 ```
 
 ## Fast bookshelf list (no per-book scrape)
 
 ```bash
 npm run bookshelf:list
-curl http://localhost:3001/api/kdp/bookshelf
+npm run api -- GET /api/kdp/bookshelf
 ```
 
 ## API

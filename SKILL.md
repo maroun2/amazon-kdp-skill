@@ -20,7 +20,7 @@ Self-contained skill repo with a local Express + Playwright server. Amazon has *
 
 Session persists outside repo in `~/.config/amazon-kdp-skill/` with mode 0600.
 
-Before login or Amazon access, run `npm run egress:verify`. Configure owned SSH route per [docs/SSH-EGRESS.md](docs/SSH-EGRESS.md). No direct fallback. `egress_down`, `operation_busy` and `kdp` errors require their own fixes. `auth_required` or `challenge_required` allows service-specific recovery; only `input_needed` asks user to act. Every command for same account must share session directory. Successful operations refresh saved state; failed authentication or parsing preserves it. File uploads share 20-attempt rolling-hour cap, including uncertain transfers. Never promise permanent login or zero ban risk.
+Before login or Amazon access, run `npm run egress:verify`. Configure owned SSH route per [docs/SSH-EGRESS.md](docs/SSH-EGRESS.md). No direct fallback. `egress_down`, `operation_busy` and `kdp` errors require their own fixes. `probe_failed` means Amazon did not answer the sign-in check: try again, do not ask the user to sign in. `auth_required` or `challenge_required` allows service-specific recovery; only `input_needed` asks user to act. Every command for same account must share session directory. Successful operations refresh saved state; failed authentication or parsing preserves it. File uploads share 20-attempt rolling-hour cap, including uncertain transfers. Never promise permanent login or zero ban risk.
 
 ## Sequential operations (required)
 
@@ -56,6 +56,7 @@ This avoids HTTP timeouts, Amazon "Server Busy" rate limits, and browser/session
 | Push pricing / KDP Select | [skills/update-pricing/SKILL.md](skills/update-pricing/SKILL.md) |
 | Upload interior / cover PDFs | [skills/upload-content/SKILL.md](skills/upload-content/SKILL.md) |
 | Full publish wizard (create → publish) | [skills/publish-book/SKILL.md](skills/publish-book/SKILL.md) |
+| Ads, Kindle eBook, A+, public listing check | [docs/COMMANDS.md](docs/COMMANDS.md) |
 
 ## Quick commands (agent runs these)
 
@@ -71,7 +72,7 @@ npm run sync:book -- ID paperback # refresh one book
 npm run metadata:get              # print cached JSON
 npm run metadata:export           # cache → Excel
 npm run metadata:analyze          # keyword/category audit
-npm run update:metadata -- file.json --dry-run
+npm run update:metadata -- file.json            # dry run; --live saves
 npm run publish:book -- examples/publish-book.example.json
 ```
 
@@ -120,9 +121,37 @@ Global rate limit (random 4-10s before every request)
 | Unpublish live title | `POST /api/kdp/titles/unpublish` |
 | Delete draft | `POST /api/kdp/titles/delete` |
 | Archive title | `POST /api/kdp/titles/archive` |
+| Approve print proof | `npm run approve-proof -- TITLE_ID FORMAT INTERIOR.pdf COVER.pdf` |
 | Recovery learnings | `GET /api/kdp/recovery/learnings` |
 
-Always **dry-run one book** before live writes on additional books. Never set `publish: true` without explicit user confirmation.
+Always **dry-run one book** before live writes on additional books. Everything is a dry run unless
+the script gets `--live` or the request says exactly `"dryRun": false`. A dry run cannot write.
+
+**Publish, unpublish, delete, archive, proof approval and a free ISBN need the user's approval.** The first
+attempt is refused with `approval_required`, a summary and a six-character code. Then:
+
+1. Show the user the whole summary: action, title, format, price, values and files. Name the values
+   marked "not checked": nobody has looked at those.
+2. Wait for a clear yes to exactly that. An earlier or general "go ahead" does not count.
+3. Run `npm run approve -- CODE`, then the same command again within 30 minutes.
+
+**Never run `approve` without that yes.** The tool cannot tell who ran it. The approval works once
+and only for the values shown; if anything changes, ask again.
+
+- The commands in `docs/COMMANDS.md` use `--confirm` instead of `--live` and need an approval for
+  every write, also for a draft. Their dry run returns `approval.code` and `approval.summary`.
+- **`outcome_unknown` means: stop.** The change may have gone through. Tell the user to check the
+  account by hand. Do not run the command again, and do not try another way.
+- A nonzero exit code means it was not done, or not proven. Never report such a run as a success.
+- Publishing approves the draft as saved on KDP. With changes still to save, the first live run saves
+  them and then stops with the code. New print files add one more round for the proof.
+- `draft_save_unavailable` means KDP offers only "Save and Publish", typically for a live book.
+  Nothing was saved. Changing it means publishing it, so ask for that approval.
+- `write_blocked` means a dry run or a script tried to write. Do not work around it.
+
+The scripts read the API token themselves. For an endpoint without a script use
+`npm run api -- POST /api/kdp/... body.json`. Never print the token or put it in a spec file.
+See [docs/SECURITY-HARDENING.md](docs/SECURITY-HARDENING.md).
 
 Batch REST endpoints (`/batch`) are for manual/advanced use. **Agents must not use them for multi-book work** — call the single-book endpoint repeatedly, one title at a time, waiting for each to complete.
 
@@ -130,7 +159,7 @@ Batch REST endpoints (`/batch`) are for manual/advanced use. **Agents must not u
 
 Write flows (details save, content upload, pricing, publish wizard) **retry with recovery** when KDP blocks progress:
 
-- Built-in playbook: dismiss modals, set release date, approve manuscript preview, select cover upload accordion, bypass Server Busy, wait for processing, etc.
+- Built-in playbook: dismiss modals, set release date, select cover upload accordion, bypass Server Busy, wait for processing, etc.
 - **Learnings file**: `.kdp-session/recovery-learnings.json` — successful error→action pairs are ranked higher on future runs.
 - Publish API responses may include `recoveryLog` describing what was tried.
 
@@ -143,9 +172,9 @@ If recovery exhausts retries, read `errors` and `recoveryLog`, then fix the unde
 3. **Never commit** `.kdp-session/` or downloaded `.xlsx` files.
 4. **Rate limiting**: the server waits a random 4-10s before every KDP page load and API call (`KDP_REQUEST_DELAY_MIN_MS` / `KDP_REQUEST_DELAY_MAX_MS`). Do not bypass this.
 5. **Metadata/pricing updates**: dry-run one book, then apply live changes **one book per request**.
-6. **Verify saves** by re-reading metadata from KDP (built into update flows).
+6. **Saves are verified** on a freshly loaded page by the tool. Without that proof they end as `outcome_unknown`.
 7. **Categories**: writable via browse node IDs or modal path picker (`POST /api/kdp/categories/update` or publish wizard).
-8. **Publish**: use `npm run publish:book` dry-run first; live publish requires `"publish": true` and user confirmation. **One book per `publish:book` invocation.**
+8. **Publish**: use `npm run publish:book` dry-run first; live publish requires `"publish": true`, `--live` and an approval. **One book per `publish:book` invocation.**
 
 ## References
 

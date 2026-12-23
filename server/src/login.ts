@@ -1,6 +1,6 @@
 import { hasDisplay, launchKdpBrowser, NoDisplayError } from './browserLaunch.js'
 import { saveSession, withSessionOperation, sessionExists, sessionFilePath } from './session.js'
-import { KdpAuthError, KdpChallengeError } from './kdpClient.js'
+import { KdpAuthError, KdpChallengeError, KdpProbeError } from './kdpClient.js'
 import { authenticatedDashboard, verifyServicePage, type AmazonService } from './serviceSession.js'
 import type { Browser, Page } from 'playwright'
 import { pageAuthState } from './authState.js'
@@ -28,7 +28,10 @@ export async function interactiveLogin(service: AmazonService = 'reports', hooks
       }
       const deadline = Date.now() + 10 * 60 * 1000
       while (Date.now() < deadline) {
-        if (await pageAuthState(page) === 'clear' && await authenticatedDashboard(page, service)) {
+        // The person may be mid-way through signing in: a failed check only means "look again".
+        const signedIn = await pageAuthState(page) === 'clear' &&
+          await authenticatedDashboard(page, service).catch(error => { if (error instanceof KdpProbeError || error instanceof KdpAuthError) return false; throw error })
+        if (signedIn) {
           await saveSession(context)
           return
         }

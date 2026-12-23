@@ -34,9 +34,15 @@ Symptoms: browser closed mid-run, `Target page, context or browser has been clos
 
 Only rows with editable title-setup links sync. Placeholder rows ("Create Kindle eBook") and incomplete setups are skipped. Check `stats` in sync response.
 
-## Save reported failure but change applied
+## `outcome_unknown`
 
-KDP shows warning banners (e.g. scheduled release, language notice) that are not save failures. Update flow verifies by **re-reading** metadata after save.
+Something was sent to Amazon and no freshly loaded page proves what it did. Look at the book on
+kdp.amazon.com. Do not run the command again before that.
+
+## Warning banners after a save
+
+KDP shows warning banners (e.g. scheduled release, language notice) that are not save failures. What
+counts is the value read back from a freshly loaded page.
 
 ## Pricing page not available after content upload
 
@@ -50,14 +56,14 @@ npm run publish:book -- output/YourBook.pricing-only.json --live
 
 ## Automatic error recovery
 
-When KDP blocks a step (modals, release-date warnings, preview required, Server Busy, etc.), the server:
+When KDP blocks a step (modals, release-date warnings, Server Busy, etc.), the server:
 
 1. **Collects blockers** from page alerts and body text
 2. **Plans recovery actions** from a built-in playbook plus **learned fixes** in `.kdp-session/recovery-learnings.json`
 3. **Retries the step** (up to 4–5 attempts) after executing recoveries
 4. **Records outcomes** — successful action/error pairs get higher priority next time
 
-Inspect learnings: `GET http://localhost:3001/api/kdp/recovery/learnings`
+Inspect learnings: `npm run api -- GET /api/kdp/recovery/learnings`
 
 Publish responses include `recoveryLog` when recoveries ran.
 

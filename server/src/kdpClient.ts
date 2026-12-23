@@ -25,6 +25,16 @@ export class KdpClientError extends Error {
   }
 }
 
+/** The sign-in check gave no proof either way (timeout, network, Amazon error, unknown page).
+ * Says nothing about the session, so it must never ask the person to sign in again. */
+export class KdpProbeError extends KdpClientError {
+  readonly code = 'probe_failed'
+  constructor(service: string, reason: string) {
+    super(`Could not check the ${service} sign-in: ${reason}. Existing session preserved; try again.`)
+    this.name = 'KdpProbeError'
+  }
+}
+
 type PmrGenerateResponse = {
   url?: string
   status?: string

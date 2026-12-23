@@ -72,7 +72,7 @@ Never print, echo, or paste the contents of the storage-state file.
 ## Disconnect
 
 ```bash
-curl -X DELETE http://localhost:3001/api/kdp/session
+npm run api -- DELETE /api/kdp/session
 ```
 
 Clears session cookies and local metadata cache.
@@ -91,6 +91,7 @@ Clears session cookies and local metadata cache.
 - **`egress_down`** → fix SSH/config/IP before login; never fall back to direct.
 - **`operation_busy`** → wait for current operation.
 - **`challenge_required`** → stop and hand off to user; no automated bypass.
+- **`probe_failed`** → Amazon gave no clear answer; try again, do not ask for a sign-in.
 - **`kdp`** → response/schema/service error; session expiry not established.
 - **`code: no_display` from login** → headless host; use the import path above, do not retry
 - **Login already in progress** → wait for browser window to finish

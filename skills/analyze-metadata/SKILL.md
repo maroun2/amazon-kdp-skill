@@ -10,7 +10,6 @@ Runs audit rules against cached metadata (requires prior sync).
 
 ```bash
 npm run metadata:analyze
-curl http://localhost:3001/api/kdp/metadata/analyze
 ```
 
 ## Checks

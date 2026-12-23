@@ -18,6 +18,7 @@ import {
   writeMetadataCache,
 } from './metadataStore.js'
 import { withSavedBrowser } from './savedBrowser.js'
+import type { WriteAccess } from './writeGate.js'
 
 const BOOKSHELF_URL = 'https://kdp.amazon.com/en_US/bookshelf'
 
@@ -43,7 +44,7 @@ const SCAN_BOOKSHELF_FN = fs.readFileSync(
 
 const FORMAT_ORDER: KdpBookFormat[] = ['kindle', 'paperback', 'hardcover']
 
-type ParsedDetails = {
+export type ParsedDetails = {
   title: string
   subtitle: string
   description: string
@@ -100,6 +101,8 @@ export type KdpBrowserOptions = {
   /** Default true. Set false for content uploads (KDP often rejects headless file uploads). */
   headless?: boolean
   viewport?: { width: number; height: number }
+  /** Default 'read': nothing can be saved. Pass 'draft' for saves and uploads. */
+  access?: WriteAccess
 }
 
 export async function withKdpPage<T>(
@@ -121,7 +124,7 @@ export async function withKdpPages<T>(
     return await fn({ action, parse })
   }, { headless, args: headless ? [] : ['--start-maximized'] }, {
     viewport: options.viewport ?? { width: 1920, height: 1080 },
-  })
+  }, options.access ?? 'read')
 }
 
 async function scanCurrentBookshelfPage(page: Page): Promise<BookshelfPageScan> {
@@ -335,6 +338,18 @@ function stripHtml(html: string): string {
     .trim()
 }
 
+/** The details step in the shape the rest of the code uses. */
+export function detailsOf({ primaryAuthorFirstName, primaryAuthorLastName, ...details }: ParsedDetails) {
+  return {
+    ...details,
+    title: details.title.trim(),
+    subtitle: details.subtitle.trim(),
+    description: stripHtml(details.description),
+    primaryAuthor: { firstName: primaryAuthorFirstName, lastName: primaryAuthorLastName },
+  }
+}
+export type BookDetails = ReturnType<typeof detailsOf>
+
 export async function fetchBookMetadata(
   requestPage: Page,
   parsePage: Page,
@@ -361,7 +376,8 @@ export async function fetchBookMetadata(
     if (!details.title.trim()) throw new KdpClientError('KDP details form did not load; metadata was not saved.')
   }
 
-  const description = stripHtml(details.description)
+  const bookDetails = detailsOf(details)
+  const { description } = bookDetails
   const hasContent =
     Boolean(details.title.trim()) ||
     Boolean(details.subtitle.trim()) ||
@@ -425,28 +441,8 @@ export async function fetchBookMetadata(
   return {
     titleId: ref.titleId,
     format: ref.format,
-    title: details.title.trim() || '(untitled)',
-    subtitle: details.subtitle.trim(),
-    description,
-    language: details.language,
-    publishingStatus: details.publishingStatus,
-    primaryAuthor: {
-      firstName: details.primaryAuthorFirstName,
-      lastName: details.primaryAuthorLastName,
-    },
-    contributors: details.contributors,
-    publisherLabel: details.publisherLabel,
-    editionNumber: details.editionNumber,
-    seriesTitle: details.seriesTitle,
-    seriesNumber: details.seriesNumber,
-    categories: details.categories,
-    keywords: details.keywords,
-    readingInterestAgeMin: details.readingInterestAgeMin,
-    readingInterestAgeMax: details.readingInterestAgeMax,
-    homeMarketplace: details.homeMarketplace,
-    isPublicDomain: details.isPublicDomain,
-    isAdultContent: details.isAdultContent,
-    largePrint: details.largePrint,
+    ...bookDetails,
+    title: bookDetails.title || '(untitled)',
     isbn: content.isbn,
     imprint: content.imprint,
     trimSize: content.trimSize,

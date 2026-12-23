@@ -14,18 +14,20 @@ const { resolveChromiumExecutablePath } = await import('../server/src/browserLau
 const { withRefreshedState } = await import('../server/src/savedBrowser.js')
 const { kdpGoto } = await import('../server/src/kdpHttp.js')
 const { settleAuth, pageAuthState } = await import('../server/src/authState.js')
-const { authenticatedDashboard, parseService, serviceFromArgs, serviceUrl } = await import('../server/src/serviceSession.js')
+const { adsAccountEntities, authenticatedDashboard, verifyServicePage, parseService, serviceFromArgs, serviceUrl } = await import('../server/src/serviceSession.js')
 const { decideRemoteResult, keepPublishedDesktop } = await import('../server/src/remoteHandoff.js')
-const { KdpAuthError, KdpChallengeError, KdpClientError } = await import('../server/src/kdpClient.js')
+const { KdpAuthError, KdpChallengeError, KdpClientError, KdpProbeError } = await import('../server/src/kdpClient.js')
 const { sessionFilePath, withSessionOperation } = await import('../server/src/session.js')
 let browser: Browser
 let origin: string
+let adsRedirect=''
 const fixture = http.createServer((req,res) => {
   res.setHeader('Content-Type', 'text/html')
   if (req.url === '/ap/signin/transient') {
     res.setHeader('Set-Cookie','refreshed=yes; Path=/')
     res.end('<input id="ap_email"><script>setTimeout(()=>location.href="/dashboard",2200)</script>')
-  } else if (req.url === '/ap/signin') res.end('<input id="ap_password">')
+  } else if (req.url?.startsWith('/trim/')) { res.statusCode=302; res.setHeader('Location',adsRedirect); res.end() }
+  else if (req.url === '/ap/signin') res.end('<input id="ap_password">')
   else if (req.url === '/ap/mfa') res.end('<input id="auth-mfa-otpcode">')
   else if (req.url === '/captcha') res.end('<input id="captchacharacters">')
   else if (req.url === '/blocked') { res.statusCode=503; res.end('<input id="captchacharacters">') }
@@ -102,10 +104,12 @@ test('Ads public shell is insufficient; authenticated controls and Reports verif
   const requests:string[]=[]
   await p.route('**/*',route=>{ requests.push(route.request().url()); return route.fulfill({body:'<h1>Amazon Ads</h1>',contentType:'text/html'}) })
   try {
+    // This fixture answers the account API with a web page, so only the page itself can prove anything.
+    const unproven=()=>assert.rejects(authenticatedDashboard(p,'ads',300),KdpProbeError)
     await p.goto(serviceUrl('ads'))
-    assert.equal(await authenticatedDashboard(p,'ads'),false)
+    await unproven()
     await p.setContent('<button data-testid="account-switcher">Select account</button>')
-    assert.equal(await authenticatedDashboard(p,'ads'),false)
+    await unproven()
     await p.goto('https://advertising.amazon.com/')
     await p.setContent('<a href="/signout">Sign out</a>')
     assert.equal(await authenticatedDashboard(p,'ads'),false)
@@ -115,11 +119,11 @@ test('Ads public shell is insufficient; authenticated controls and Reports verif
     assert.equal(await authenticatedDashboard(p,'reports'),false)
     await p.goto('https://advertising.amazon.com/campaign-manager/all-campaigns')
     await p.setContent('<button>Sponsored ads - Author</button><a href="/signout">Sign out</a>')
-    assert.equal(await authenticatedDashboard(p,'ads'),false)
+    await unproven()
     await p.setContent('<button>Sponsored ads - Author</button><div>Impressions</div><div>24,307</div><div>Clicks</div><div>168</div>')
     assert.equal(await authenticatedDashboard(p,'ads'),true)
     await p.setContent('<button>Sponsored ads - Author</button><div>Impressions</div><div>Loading</div><div>Clicks</div><div>Loading</div>')
-    assert.equal(await authenticatedDashboard(p,'ads'),false)
+    await unproven()
     assert.ok(requests.every(url=>!url.includes('kdpreports')))
     await p.goto('https://kdpreports.amazon.com/reports/royalties')
     await p.setContent('<button data-testid="account-switcher">Wrong service</button>')
@@ -157,6 +161,90 @@ test('delayed automatic success after readiness/publication keeps desktop until 
   let delay=0
   await keepPublishedDesktop({isPublished:async()=>false,health:()=>({active:false}),wait:async()=>{delay++}})
   assert.equal(delay,0)
+})
+
+test('Ads account switcher API: only proof of sign-out asks for a sign-in, every other answer is a failed check', async () => {
+  const c=await browser.newContext()
+  const p=await c.newPage()
+  type Answer = {status?:number; contentType?:string; body?:string; headers?:Record<string,string>}
+  const accounts=(list:unknown)=>({body:JSON.stringify(list),contentType:'application/json'})
+  const real=accounts({accounts:[{accounts:[{entityId:'amzn1.ads-account.g.x',nestedAccounts:[{entityId:'ENTITYFIXTURE123'}]}]}]})
+  let answer:Answer|'stall'|'abort'=real
+  await p.route('**/*',route=>{
+    if (!route.request().url().includes('/trim/accountswitcher-init')) return route.fulfill({body:'<h1>Campaigns</h1>',contentType:'text/html'})
+    if (answer==='stall') return // never answered
+    return answer==='abort' ? route.abort('connectionreset') : route.fulfill(answer)
+  })
+  const probeFailed=(e:unknown)=>e instanceof KdpProbeError && e.code==='probe_failed'
+  try {
+    await p.goto('https://advertising.amazon.com/campaign-manager/all-campaigns')
+    assert.equal(await authenticatedDashboard(p,'ads'),true)
+    const unclear:Record<string,Answer|'stall'|'abort'>={
+      stall:'stall', abort:'abort', busy:{status:503,body:'busy'}, limited:{status:429,body:''}, refused:{status:403,body:'{}',contentType:'application/json'},
+      missing:{status:404,body:'{}',contentType:'application/json'}, broken:{body:'{"accounts":[',contentType:'application/json'},
+      html:{body:'<html>sign in</html>',contentType:'text/html'}, empty:{body:'',contentType:'application/json'},
+      otherSchema:accounts({message:'ok'}), list:accounts([]), noAccounts:accounts({accounts:[]}),
+    }
+    for (const [name,value] of Object.entries(unclear)) {
+      answer=value
+      await assert.rejects(authenticatedDashboard(p,'ads',300),probeFailed,name)
+    }
+    answer={status:401,body:'{}',contentType:'application/json'}
+    await assert.rejects(authenticatedDashboard(p,'ads',300),KdpAuthError)
+    // Whole verification: unclear stays a failed check, also when it repeats.
+    answer=unclear.refused
+    await assert.rejects(verifyServicePage(p,'ads',1500),probeFailed)
+    answer={status:401,body:''}
+    await assert.rejects(verifyServicePage(p,'ads',1500),KdpAuthError)
+    // The page itself may still prove the account while the API is down.
+    answer=unclear.busy
+    await p.goto('https://advertising.amazon.com/campaign-manager/all-campaigns?entityId=ENTITYFIXTURE123')
+    await p.setContent('<button data-testid="account-switcher">Fixture account</button>')
+    assert.equal(await authenticatedDashboard(p,'ads',300),true)
+    answer=real
+    await p.goto('https://advertising.amazon.com/')
+    assert.equal(await authenticatedDashboard(p,'ads'),false,'public landing path never counts')
+  } finally { await c.close() }
+})
+
+test('Ads account API redirect: to the sign-in page is proof of sign-out, to anywhere else is not', async () => {
+  // Playwright cannot fake a redirect inside a page, so the Ads host name leads to the local server.
+  const local=await chromium.launch({headless:true,executablePath:resolveChromiumExecutablePath()!,
+    args:['--no-sandbox',`--host-resolver-rules=MAP * 127.0.0.1:${new URL(origin).port}`]})
+  try {
+    const p=await local.newPage()
+    await p.goto('http://advertising.amazon.com/cm/campaigns')
+    adsRedirect='http://www.amazon.com/ap/signin?openid=1'
+    await assert.rejects(authenticatedDashboard(p,'ads',2000),KdpAuthError)
+    adsRedirect='http://advertising.amazon.com/maintenance?next=/ap/signin'
+    await assert.rejects(authenticatedDashboard(p,'ads',2000),KdpProbeError)
+  } finally { await local.close() }
+})
+
+test('the whole check has a time limit, whatever part of it hangs', async () => {
+  const c=await browser.newContext()
+  const p=await c.newPage()
+  try {
+    await p.route('**/*',()=>{}) // the page itself never loads
+    let started=Date.now()
+    await assert.rejects(verifyServicePage(p,'ads',1000,1000),(e:unknown)=>e instanceof KdpProbeError)
+    assert.ok(Date.now()-started<4000,`took ${Date.now()-started} ms`)
+    await p.unrouteAll()
+    // The API answers, then the page hangs while it is being read.
+    const hang=()=>new Promise(()=>{})
+    const stuck={url:()=>'https://advertising.amazon.com/cm/campaigns',on:()=>{},off:()=>{},evaluate:async()=>({status:503,body:''}),
+      locator:()=>({count:hang}),getByText:hang} as unknown as Page
+    started=Date.now()
+    await assert.rejects(authenticatedDashboard(stuck,'ads',200),KdpProbeError)
+    assert.ok(Date.now()-started<4000)
+  } finally { await c.close() }
+})
+
+test('a page too stuck to run the probe still ends in time', async () => {
+  const stuck={url:()=>'https://advertising.amazon.com/cm/campaigns',evaluate:()=>new Promise(()=>{}),on:()=>{},off:()=>{}} as unknown as Page
+  const started=Date.now()
+  await assert.rejects(adsAccountEntities(stuck,100),KdpProbeError)
+  assert.ok(Date.now()-started<2500)
 })
 
 test('real launcher suppresses stale URL when worker recovers during public route health check', async () => {

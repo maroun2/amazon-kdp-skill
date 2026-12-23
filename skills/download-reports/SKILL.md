@@ -27,18 +27,10 @@ node scripts/kdp-cli.mjs download-report ./my-report.xlsx
 node scripts/kdp-cli.mjs download-report ./may-jun.xlsx --from 2026-05 --to 2026-06
 ```
 
-```bash
-curl -X POST http://localhost:3001/api/kdp/reports/download \
-  -H 'Content-Type: application/json' \
-  -d '{"startMonth":"2026-05","endMonth":"2026-06"}' \
-  -o royalties.xlsx
-```
-
 ## API
 
-```bash
-curl -X POST http://localhost:3001/api/kdp/sync -o royalties.xlsx
-```
+`POST /api/kdp/sync` and `POST /api/kdp/reports/download` return the `.xlsx` itself. Use
+`download-report` above, which sends the API token and writes the file.
 
 Response headers: `X-KDP-Report-Start`, `X-KDP-Report-End`.
 

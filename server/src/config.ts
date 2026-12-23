@@ -8,6 +8,29 @@ const repoRoot = path.resolve(__dirname, '../..')
 
 export const PORT = Number(process.env.KDP_SERVER_PORT || 3001)
 
+/**
+ * The only address this server listens on. It drives a live, MFA-satisfied Amazon
+ * session and can publish and delete books. From another machine use an SSH tunnel.
+ */
+export const BIND_HOST = '127.0.0.1'
+
+/**
+ * Token required on every request. Normally empty here: the server then creates
+ * one in API_TOKEN_FILE at startup, and local clients read that file. Setting
+ * KDP_API_TOKEN overrides it.
+ */
+export const API_TOKEN = (process.env.KDP_API_TOKEN || '').trim()
+
+/**
+ * Browser origins allowed to call the API. Empty by default: every bundled
+ * client is server-side (Node fetch sends no Origin), so nothing legitimate
+ * needs cross-origin access.
+ */
+export const ALLOWED_ORIGINS = (process.env.KDP_CORS_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean)
+
 function envInt(name: string): number | null {
   const raw = process.env[name]
   if (raw === undefined || raw.trim() === '') return null
@@ -58,6 +81,12 @@ function resolveSessionDir(): string {
 }
 
 export const SESSION_FILE = path.join(SESSION_DIR, 'amazon-kdp.json')
+
+export const API_TOKEN_FILE = path.join(SESSION_DIR, 'api-token')
+
+/** Requests and one-time approvals for actions that change a live book. */
+export const APPROVALS_FILE =
+  process.env.KDP_APPROVALS_FILE?.trim() || path.join(SESSION_DIR, 'approvals.json')
 
 export const KDP_REPORTS_ORIGIN = 'https://kdpreports.amazon.com'
 

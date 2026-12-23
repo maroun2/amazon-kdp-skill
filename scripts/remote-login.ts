@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { interactiveLogin } from '../server/src/login.js'
 import { authenticatedDashboard, checkServiceSession, serviceFromArgs } from '../server/src/serviceSession.js'
 import { pageAuthState } from '../server/src/authState.js'
-import { KdpChallengeError } from '../server/src/kdpClient.js'
+import { KdpAuthError, KdpChallengeError, KdpProbeError } from '../server/src/kdpClient.js'
 import { decideRemoteResult, keepPublishedDesktop } from '../server/src/remoteHandoff.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -33,7 +33,16 @@ async function worker() {
           if (await fs.access(path.join(controlDir!, 'published')).then(()=>true,()=>false)) { return }
           if (await pageAuthState(page) === 'clear') {
             await state({status:'verifying'})
-            if (await authenticatedDashboard(page, service)) return
+            let signedOut = false
+            const proven = await authenticatedDashboard(page, service).catch(error => {
+              signedOut = error instanceof KdpAuthError
+              if (signedOut || error instanceof KdpProbeError) return false
+              throw error
+            })
+            if (proven) return
+            // Only proof of sign-out calls the person. Anything unclear stays in verifying.
+            if (!signedOut) { await pause(1000); continue }
+            await state({status:'input_needed'})
           } else await state({status:'input_needed'})
           await pause(100)
         }

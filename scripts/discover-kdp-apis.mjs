@@ -115,27 +115,6 @@ async function main() {
       await new Promise((r) => setTimeout(r, 4000))
     }
 
-    // booksMetadata often requires POST from the reports dashboard context
-    result.reportsEndpointsPost = {}
-    for (const ep of ['/api/v2/reports/booksMetadata', '/api/v2/reports/customerMetadata']) {
-      const url = `${REPORTS_ORIGIN}${ep}`
-      result.reportsEndpointsPost[ep] = await page.evaluate(async (fetchUrl) => {
-        try {
-          const res = await fetch(fetchUrl, {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}',
-          })
-          const text = await res.text()
-          return { ok: res.ok, status: res.status, preview: text.slice(0, 2000) }
-        } catch (e) {
-          return { ok: false, error: e instanceof Error ? e.message : String(e) }
-        }
-      }, url)
-      await new Promise((r) => setTimeout(r, 4000))
-    }
-
     await page.goto(`${KDP_ORIGIN}/en_US/bookshelf`, {
       waitUntil: 'networkidle',
       timeout: 120_000,

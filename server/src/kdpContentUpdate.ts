@@ -1,4 +1,3 @@
-import { uploadFile } from './uploadQuota.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -6,19 +5,29 @@ import type { Page } from 'playwright'
 import { KdpAuthError, KdpClientError } from './kdpClient.js'
 import { fetchBookMetadata, setupPageUrl, withKdpPage } from './kdpMetadata.js'
 import { kdpGoto } from './kdpHttp.js'
-import { kdpThrottle } from './kdpRateLimit.js'
 import {
   type KdpBookFormat,
   type KdpBookMetadata,
   patchBookInCache,
 } from './metadataStore.js'
-import { clickKdpActionButton, dismissKdpOverlays } from './kdpUiHelpers.js'
-import { gatherBlockers, runWithRecovery, type RecoveryAttempt } from './kdpRecovery.js'
+import { dismissKdpOverlays, saveDraft } from './kdpUiHelpers.js'
+import { type ApprovalIntent, ApprovalRequiredError, peekApproval } from './approvals.js'
+import { runBatch } from './batch.js'
+import { onFreshPage, openSetupPage, readContentFields } from './bookState.js'
+import { identifyFile, lastUploadedFile } from './uploadLedger.js'
+import { uploadFile } from './uploadQuota.js'
+import { confirmIrreversible, expectSame, pressIrreversible, proveOutcome, requireDraftAccess } from './writeGate.js'
+import { runWithRecovery, type RecoveryAttempt } from './kdpRecovery.js'
 import {
-  approveManuscriptIfNeeded,
+  approvePrintProof,
+  type ContentFileStatus,
+  filesNotFromThisRun,
+  isFailed,
+  isPricingOpen,
   isSuccess,
   readContentFileStatus,
-  saveContentPage,
+  readProofIntent,
+  readSavedContentStatus,
   selectPdfCoverUploadOption,
   waitForContentFileStatus,
   waitForCoverUploadSuccessElement,
@@ -42,10 +51,12 @@ export type KdpPrintContentSettings = {
   aiImagesTool?: string
   aiTranslationsAmount?: string
   containsAiContent?: boolean
+  /** Default false. KDP does not take an ISBN back, so this needs its own approval. */
   assignFreeIsbn?: boolean
 }
 
 export type KdpContentUploadOptions = {
+  /** Default true: nothing is uploaded unless the caller passes false. */
   dryRun?: boolean
   printSettings?: KdpPrintContentSettings
 }
@@ -75,7 +86,6 @@ function contentInputSelector(fileType: 'interior' | 'cover'): string {
       '#data-print-book-publisher-interior-file-upload-AjaxInput',
       '#data-hardcover-book-publisher-interior-file-upload-AjaxInput',
       'input[type="file"][id*="interior"]',
-      'input[type="file"][accept*="pdf"]',
     ].join(', ')
   }
   return [
@@ -86,22 +96,34 @@ function contentInputSelector(fileType: 'interior' | 'cover'): string {
   ].join(', ')
 }
 
-async function clickSaveOnContentPage(page: Page): Promise<void> {
-  await saveContentPage(page)
+const INK_VALUES: Record<string, string[]> = {
+  premium_color: ['COLOR_COLOR'], standard_color: ['COLOR_WHITE'], black_and_white: ['BW_WHITE', 'BW_CREAM'],
 }
 
-async function ensurePremiumColorSelected(page: Page): Promise<void> {
-  await page.evaluate(`(() => {
-    const premium = document.querySelector(
-      'input[name="data[print_book][ink_and_paper]"][value="COLOR_COLOR"]',
-    )
-    if (premium && !premium.checked) {
-      premium.checked = true
-      premium.dispatchEvent(new Event('change', { bubbles: true }))
-      premium.dispatchEvent(new Event('input', { bubbles: true }))
-    }
-  })()`)
-  await page.waitForTimeout(1000)
+/** Differences between wanted print settings and the stored ones. What the page does not show counts as different. */
+export async function printSettingMismatches(page: Page, settings: KdpPrintContentSettings): Promise<string[]> {
+  const shown = await readContentFields(page)
+  const problems: string[] = []
+  const compare = (name: string, wanted: unknown, field: string, accepted: string[]): void => {
+    const actual = shown[field]
+    if (wanted !== undefined && !accepted.includes(actual ?? '')) problems.push(`${name}: wanted ${String(wanted)}, page shows ${actual || 'nothing'}`)
+  }
+  const flag = (value?: boolean): string[] => [String(value)]
+  // KDP stores the trim size in hundredths of an inch.
+  const inches = (value?: number): string[] => [String(Math.round(Number(value) * 100)), String(value)]
+  compare('trimWidthIn', settings.trimWidthIn, 'trimWidth', inches(settings.trimWidthIn))
+  compare('trimHeightIn', settings.trimHeightIn, 'trimHeight', inches(settings.trimHeightIn))
+  compare('inkAndPaper', settings.inkAndPaper, 'inkAndPaper', [settings.inkAndPaper ?? '', ...(INK_VALUES[settings.inkAndPaper ?? ''] ?? [])])
+  compare('interiorHasBleed', settings.interiorHasBleed, 'bleed', flag(settings.interiorHasBleed))
+  compare('coverFinish', settings.coverFinish, 'coverFinish', [settings.coverFinish ?? ''])
+  compare('hasPublisherBarcode', settings.hasPublisherBarcode, 'publisherBarcode', flag(settings.hasPublisherBarcode))
+  compare('containsAiContent', settings.containsAiContent, 'aiContent', [settings.containsAiContent ? 'YES' : 'NO'])
+  compare('aiTextAmount', settings.aiTextAmount, 'aiText', [settings.aiTextAmount ?? ''])
+  compare('aiTextTool', settings.aiTextTool, 'aiTextTool', [settings.aiTextTool ?? ''])
+  compare('aiImagesAmount', settings.aiImagesAmount, 'aiImages', [settings.aiImagesAmount ?? ''])
+  compare('aiImagesTool', settings.aiImagesTool, 'aiImagesTool', [settings.aiImagesTool ?? ''])
+  compare('aiTranslationsAmount', settings.aiTranslationsAmount, 'aiTranslations', [settings.aiTranslationsAmount ?? ''])
+  return problems
 }
 
 async function clearFailedContentUploads(page: Page): Promise<void> {
@@ -117,39 +139,46 @@ async function clearFailedContentUploads(page: Page): Promise<void> {
   await page.waitForTimeout(2500)
 }
 
-async function uploadInteriorFile(page: Page, filePath: string): Promise<void> {
-  await revealContentUpload(page, 'interior')
-  const input = page.locator('#data-print-book-publisher-interior-file-upload-AjaxInput')
-  await uploadFile(input, filePath)
-  await waitForUploadSuccess(page, path.basename(filePath))
-  await waitForContentFileStatus(page, 'manuscript', { timeoutMs: 300_000 }).catch(() => {})
-}
-
-async function uploadCoverFile(page: Page, filePath: string): Promise<void> {
-  await page.setViewportSize({ width: 1920, height: 1080 })
-  await selectPdfCoverUploadOption(page)
-  for (let i = 0; i < 3; i++) {
-    await dismissKdpOverlays(page)
-    await page.waitForTimeout(500)
-  }
-
-  const coverInput = page.locator('#data-print-book-publisher-cover-file-upload-AjaxInput')
-  await coverInput.waitFor({ state: 'attached', timeout: 30_000 })
-  await uploadFile(coverInput, filePath)
-
-  await waitForCoverUploadSuccessElement(page).catch(async () => {
-    await waitForUploadSuccess(page, path.basename(filePath))
-    await waitForContentFileStatus(page, 'cover', { timeoutMs: 600_000 })
+/** Send one file and wait until KDP names exactly this one. Not proven means unknown, never "try again". */
+async function sendFile(page: Page, titleId: string, format: KdpBookFormat, kind: 'interior' | 'cover', filePath: string): Promise<string> {
+  await revealContentUpload(page, kind)
+  if (kind === 'cover') await selectPdfCoverUploadOption(page)
+  await dismissKdpOverlays(page)
+  const input = page.locator(contentInputSelector(kind)).first()
+  await input.waitFor({ state: 'attached', timeout: 30_000 })
+  const before = await readSavedContentStatus(page, titleId, format)
+  const shownNow = kind === 'interior' ? before.interiorFileName : before.coverFileName
+  const { file } = await uploadFile(input, filePath, kind, titleId, format, shownNow)
+  await proveOutcome(`Upload of ${file} to ${titleId}`, async () => {
+    await page.waitForFunction(
+      ({ field, name }) => [...document.querySelectorAll<HTMLInputElement>(`input[name$="[${field}][source_file_name]"]`)].some((el) => el.value.trim() === name) ||
+        document.body.innerText.includes(name),
+      { field: `publisher_${kind}`, name: file },
+      { timeout: 600_000 },
+    ).catch(() => { throw new Error('KDP did not show the file within 10 minutes') })
+    // Processing may go on after the save, so a slow status is not a failure here.
+    await waitForContentFileStatus(page, kind === 'interior' ? 'manuscript' : 'cover', { timeoutMs: 300_000 }).catch(() => {})
   })
+  return file
 }
 
-function needsUpload(status: ContentFileStatus, kind: 'interior' | 'cover'): boolean {
-  return kind === 'interior'
-    ? !isSuccess(status.manuscriptStatus)
-    : !isSuccess(status.coverStatus)
+/**
+ * Skip an upload only when KDP holds this very file. A finished upload with the
+ * same name may be an older version of the book.
+ */
+export async function needsUpload(
+  titleId: string,
+  format: KdpBookFormat,
+  status: ContentFileStatus,
+  kind: 'interior' | 'cover',
+  filePath: string,
+): Promise<boolean> {
+  if (!isSuccess(kind === 'interior' ? status.manuscriptStatus : status.coverStatus)) return true
+  const wanted = await identifyFile(filePath)
+  const onPage = kind === 'interior' ? status.interiorFileName : status.coverFileName
+  const sent = await lastUploadedFile(titleId, format, kind)
+  return onPage !== sent?.file || sent.sha256 !== wanted.sha256
 }
-
-type ContentFileStatus = Awaited<ReturnType<typeof readContentFileStatus>>
 
 async function revealContentUpload(page: Page, fileType: 'interior' | 'cover'): Promise<void> {
   if (fileType === 'interior') {
@@ -173,74 +202,41 @@ async function revealContentUpload(page: Page, fileType: 'interior' | 'cover'): 
   }
 }
 
-export async function assignFreeKdpIsbn(page: Page): Promise<string | null> {
-  await dismissKdpOverlays(page)
+const FREE_ISBN_LABEL = /^get (?:a )?free kdp isbn$/i
+const ASSIGN_ISBN_LABEL = /^assign (?:me a (?:free )?(?:kdp )?)?isbn$/i
 
-  const existing = await page.evaluate(
-    () => (document.getElementById('print-isbn-free-isbn') as HTMLInputElement | null)?.value || null,
-  )
+const isbnIntent = (titleId: string, format: KdpBookFormat): ApprovalIntent =>
+  ({ action: 'assign-isbn', titleId, format, values: { isbn: 'a free KDP ISBN; it cannot be given back' } })
+
+/**
+ * Give the book on the open content page a free KDP ISBN. KDP does not take it
+ * back, so this needs an approval of its own. Returns the ISBN a fresh page shows.
+ */
+export async function assignFreeKdpIsbn(page: Page, titleId: string, format: KdpBookFormat): Promise<string> {
+  const existing = (await readSavedContentStatus(page, titleId, format)).isbn
   if (existing) return existing
-
-  try {
-    await clickKdpActionButton(page, {
-      buttonIds: ['free-print-isbn-btn-announce'],
-      labels: ['Get a free KDP ISBN'],
-    })
-  } catch {
-    await page.evaluate(`(() => {
-      const btn = document.getElementById('free-print-isbn-btn-announce')
-      if (btn) btn.click()
-      const freeRadio = document.getElementById('print-isbn')
-      if (freeRadio) {
-        freeRadio.checked = true
-        freeRadio.dispatchEvent(new Event('change', { bubbles: true }))
-      }
-    })()`)
-  }
-  await page.waitForTimeout(1500)
+  const intent = isbnIntent(titleId, format)
+  await peekApproval(intent)
   await dismissKdpOverlays(page)
 
-  try {
-    await clickKdpActionButton(page, {
-      buttonIds: ['print-isbn-confirm-button-announce', 'free-isbn-confirm-button-announce'],
-      labels: ['Assign ISBN'],
-    })
-  } catch {
-    await page.evaluate(`(() => {
-      const btn =
-        document.getElementById('print-isbn-confirm-button-announce') ||
-        document.getElementById('free-isbn-confirm-button-announce')
-      if (btn) btn.click()
-    })()`)
-  }
-  await page.waitForTimeout(3000)
-
-  for (let i = 0; i < 15; i++) {
-    await page.waitForTimeout(2000)
-    const isbn = await page.evaluate(
-      () => (document.getElementById('print-isbn-free-isbn') as HTMLInputElement | null)?.value || null,
-    )
-    if (isbn) return isbn
-  }
-  return null
-}
-
-async function waitForUploadSuccess(page: Page, fileName: string): Promise<void> {
-  const base = fileName.replace(/\.[^.]+$/, '')
-  await page
-    .waitForFunction(
-      (wanted) => {
-        const text = document.body.innerText || ''
-        return (
-          new RegExp(`${wanted}.*uploaded successfully`, 'i').test(text) ||
-          /uploaded successfully/i.test(text)
-        )
-      },
-      base,
-      { timeout: 600_000 },
-    )
-    .catch(() => {})
-  await page.waitForTimeout(3000)
+  const grant = await pressIrreversible(page, intent, {
+    control: page.locator('#free-print-isbn-btn-announce').or(page.getByRole('button', { name: FREE_ISBN_LABEL })),
+    label: FREE_ISBN_LABEL,
+    confirm: {
+      control: page.locator('#print-isbn-confirm-button-announce, #free-isbn-confirm-button-announce')
+        .or(page.getByRole('button', { name: ASSIGN_ISBN_LABEL })),
+      label: ASSIGN_ISBN_LABEL,
+    },
+  })
+  return proveOutcome(`Assigning an ISBN to ${titleId} (${format})`, async () => {
+    await confirmIrreversible(page, grant)
+    for (let look = 1; ; look++) {
+      await page.waitForTimeout(5000)
+      const { isbn } = await readSavedContentStatus(page, titleId, format)
+      if (isbn) return isbn
+      if (look === 3) throw new Error('the content page shows no ISBN')
+    }
+  }, page)
 }
 
 export type CompletePrintContentSpec = {
@@ -249,11 +245,16 @@ export type CompletePrintContentSpec = {
   printSettings?: KdpPrintContentSettings
 }
 
+/** Approving the print proof is a separate decision and needs its own approval. */
+export type ProofState =
+  | { state: 'approved' | 'not-ready' }
+  | { state: 'approval-required'; code: string; detail: string }
+
 export type CompletePrintContentResult = {
-  interiorUploaded: boolean
-  coverUploaded: boolean
+  /** False when KDP already had exactly these files and settings. */
+  changed: boolean
   isbn: string | null
-  errors: string[]
+  proof: ProofState
   recoveryLog?: RecoveryAttempt[]
 }
 
@@ -263,13 +264,15 @@ async function completePrintContentOnce(
   format: KdpBookFormat,
   spec: CompletePrintContentSpec,
 ): Promise<Omit<CompletePrintContentResult, 'recoveryLog'>> {
-  const errors: string[] = []
-
-  if (format !== 'paperback') {
-    throw new KdpClientError('completePrintContentOnPage supports paperback only.')
-  }
+  const files = ([['cover', spec.coverPath], ['interior', spec.interiorPath]] as const).filter(([, file]) => file)
+  for (const [, file] of files) if (!fs.existsSync(file)) throw new KdpClientError(`File not found: ${file}`)
 
   await openContentPage(page, format, titleId)
+  // Asked for first: a refusal must not leave a half-changed draft behind.
+  if (spec.printSettings?.assignFreeIsbn) {
+    await assignFreeKdpIsbn(page, titleId, format)
+    await openContentPage(page, format, titleId)
+  }
 
   let status = await readContentFileStatus(page)
   if (/error|fail/i.test(status.manuscriptStatus) || /error|fail/i.test(status.coverStatus)) {
@@ -277,116 +280,97 @@ async function completePrintContentOnce(
     status = await readContentFileStatus(page)
   }
 
-  const settings = { ...spec.printSettings, assignFreeIsbn: true }
-  await fillPrintContentOnPage(page, settings)
-  await ensurePremiumColorSelected(page)
-  await page.waitForTimeout(2000)
-  await saveContentPage(page).catch(() => {})
+  const settings = spec.printSettings ?? {}
+  const pendingSettings = await printSettingMismatches(page, settings)
+  const pendingFiles = []
+  for (const [kind, file] of files) if (await needsUpload(titleId, format, status, kind, file)) pendingFiles.push([kind, file] as const)
+  const changed = pendingSettings.length > 0 || pendingFiles.length > 0
 
-  status = await readContentFileStatus(page)
-  const interiorName = spec.interiorPath
-    ? path.basename(spec.interiorPath).replace(/\.[^.]+$/, '')
-    : ''
-  const coverName = spec.coverPath ? path.basename(spec.coverPath).replace(/\.[^.]+$/, '') : ''
-
-  const isbn = await assignFreeKdpIsbn(page)
-  if (!isbn) errors.push('Could not assign free KDP ISBN.')
-  else await saveContentPage(page).catch(() => {})
-
-  status = await readContentFileStatus(page)
-  if (isSuccess(status.manuscriptStatus)) {
-    const preApproved = await approveManuscriptIfNeeded(page)
-    if (!preApproved) errors.push('Could not approve existing manuscript before cover upload.')
-    else await saveContentPage(page).catch(() => {})
+  if (changed) {
+    const { skipped } = await fillPrintContentOnPage(page, settings)
+    if (skipped.length > 0) throw new KdpClientError(`The content page has no field for: ${skipped.join(', ')}. Nothing was saved.`)
+    await page.waitForTimeout(2000)
+    const sent: Array<['interior' | 'cover', string]> = []
+    for (const [kind, file] of pendingFiles) sent.push([kind, await sendFile(page, titleId, format, kind, file)])
+    const what = `Saving the content of ${titleId} (${format})`
+    // With a file already sent, a missing save button does not mean that nothing changed.
+    await (sent.length > 0 ? proveOutcome(what, () => saveDraft(page, titleId, format)) : saveDraft(page, titleId, format))
+    await proveOutcome(what, async () => {
+      status = await readSavedContentStatus(page, titleId, format)
+      const differences = sent.filter(([kind, name]) => name !== (kind === 'interior' ? status.interiorFileName : status.coverFileName))
+        .map(([kind, name]) => `${kind}: sent ${name}, KDP shows ${(kind === 'interior' ? status.interiorFileName : status.coverFileName) || 'nothing'}`)
+      if (pendingSettings.length > 0) {
+        differences.push(...await onFreshPage(page, async (fresh) => {
+          await openSetupPage(fresh, format, titleId, 'content')
+          return printSettingMismatches(fresh, settings)
+        }))
+      }
+      expectSame(differences)
+    })
   }
 
-  if (spec.coverPath && needsUpload(status, 'cover')) {
-    if (!fs.existsSync(spec.coverPath)) {
-      throw new KdpClientError(`Cover file not found: ${spec.coverPath}`)
-    }
+  // The draft is complete without this. Pricing stays locked until it is done.
+  let proof: ProofState = { state: 'not-ready' }
+  await openContentPage(page, format, titleId)
+  status = await readSavedContentStatus(page, titleId, format)
+  if (isSuccess(status.manuscriptStatus) && isSuccess(status.coverStatus)) {
     try {
-      await uploadCoverFile(page, spec.coverPath)
-      status = await readContentFileStatus(page)
-      await saveContentPage(page).catch(() => {})
+      // Open pricing means KDP already has an approved proof, unless files are new.
+      if (pendingFiles.length > 0 || !(await isPricingOpen(page, titleId, format))) {
+        await approveProofOfFiles(page, titleId, format, spec)
+      }
+      proof = { state: 'approved' }
     } catch (e) {
-      errors.push(e instanceof Error ? e.message : 'Cover upload failed.')
+      if (!(e instanceof ApprovalRequiredError)) throw e
+      proof = { state: 'approval-required', code: e.approvalCode, detail: e.message }
     }
   }
-
-  if (spec.interiorPath && needsUpload(status, 'interior')) {
-    if (!fs.existsSync(spec.interiorPath)) {
-      throw new KdpClientError(`Interior file not found: ${spec.interiorPath}`)
-    }
-    try {
-      await uploadInteriorFile(page, spec.interiorPath)
-      status = await readContentFileStatus(page)
-      await saveContentPage(page).catch(() => {})
-    } catch (e) {
-      errors.push(e instanceof Error ? e.message : 'Interior upload failed.')
-    }
-  }
-
-  const approved = await approveManuscriptIfNeeded(page)
-  if (!approved && !isSuccess(status.coverStatus)) {
-    errors.push('Could not launch previewer and approve manuscript.')
-  }
-  await clickSaveOnContentPage(page)
-
-  const parsePage = await page.context().newPage()
-  let refreshed: KdpBookMetadata | null = null
-  try {
-    refreshed = await fetchBookMetadata(page, parsePage, { titleId, format })
-  } finally {
-    await parsePage.close().catch(() => {})
-  }
-  if (refreshed) await patchBookInCache(refreshed)
-
-  status = await readContentFileStatus(page)
-
-  const coverOk = isSuccess(status.coverStatus) || refreshed?.coverStatus === 'SUCCESS'
-  const interiorOk =
-    isSuccess(status.manuscriptStatus) || refreshed?.manuscriptStatus === 'SUCCESS'
-
-  return {
-    interiorUploaded: Boolean(
-      !spec.interiorPath ||
-        interiorOk ||
-        (interiorName && refreshed?.interiorFileName.includes(interiorName)),
-    ),
-    coverUploaded: Boolean(!spec.coverPath || coverOk),
-    isbn: refreshed?.isbn || isbn,
-    errors,
-  }
+  return { changed, isbn: status.isbn || null, proof }
 }
 
+/**
+ * Approve the print proof of these two files. KDP shows their names but nothing about
+ * their content, so those that this run has not uploaded are uploaded again first.
+ * Without an approval it throws ApprovalRequiredError before anything is sent.
+ */
+export async function approveProofOfFiles(page: Page, titleId: string, format: KdpBookFormat, paths: { interiorPath: string; coverPath: string }): Promise<void> {
+  requireDraftAccess(page, 'approve the print proof')
+  const intent = await readProofIntent(page, titleId, format)
+  await peekApproval(intent)
+  const files = (await filesNotFromThisRun(page, titleId, format)).map((kind) => [kind, kind === 'cover' ? paths.coverPath : paths.interiorPath] as const)
+  for (const [kind, file] of files) {
+    if (!file) throw new KdpClientError(`Print proof not approved: the ${kind} has to be uploaded again first, and no file was given for it.`)
+    if ((await identifyFile(file)).sha256 !== (intent.values[kind] as { sha256: string }).sha256) {
+      throw new KdpClientError(`Print proof not approved: ${file} is not the approved ${kind}.`)
+    }
+  }
+  for (const [kind, file] of files) await uploadBookContentOnPage(page, titleId, format, kind, file, { dryRun: false })
+  // This run has to see it through: the next one would have to upload the files again.
+  for (let look = 0; files.length > 0; look++) {
+    const status = await readSavedContentStatus(page, titleId, format)
+    const states = [status.manuscriptStatus, status.coverStatus]
+    if (states.every(isSuccess)) break
+    if (states.some(isFailed) || look === 60) throw new KdpClientError(`Print proof not approved: KDP has not processed the files (interior ${states[0] || 'unknown'}, cover ${states[1] || 'unknown'}).`)
+    await page.waitForTimeout(15_000)
+  }
+  await openContentPage(page, format, titleId)
+  await approvePrintProof(page)
+}
+
+/** Save files and print settings, and say what is still missing. Throws unless a fresh page shows them. */
 export async function completePrintContentOnPage(
   page: Page,
   titleId: string,
   format: KdpBookFormat,
   spec: CompletePrintContentSpec,
 ): Promise<CompletePrintContentResult> {
+  requireDraftAccess(page, 'upload print content')
   if (format !== 'paperback') {
     throw new KdpClientError('completePrintContentOnPage supports paperback only.')
   }
-
   const { result, recoveryLog } = await runWithRecovery(
-    page,
-    { step: 'content' },
-    () => completePrintContentOnce(page, titleId, format, spec),
-    {
-      maxAttempts: 5,
-      verify: async (r) => {
-        const coverOk = !spec.coverPath || r.coverUploaded
-        const interiorOk = !spec.interiorPath || r.interiorUploaded
-        return coverOk && interiorOk
-      },
-      collectErrors: async (p, err) => {
-        const extra = err instanceof Error ? [err.message] : err ? [String(err)] : []
-        return gatherBlockers(p, extra)
-      },
-    },
+    page, { step: 'content' }, () => completePrintContentOnce(page, titleId, format, spec), { maxAttempts: 5 },
   )
-
   return { ...result, recoveryLog: recoveryLog.length > 0 ? recoveryLog : undefined }
 }
 
@@ -407,7 +391,8 @@ export async function uploadBookContentOnPage(
   filePath: string,
   options: KdpContentUploadOptions & { skipOpen?: boolean } = {},
 ): Promise<KdpContentUploadResult> {
-  const dryRun = options.dryRun ?? false
+  const dryRun = options.dryRun ?? true
+  if (!dryRun) requireDraftAccess(page, `upload the ${fileType}`)
 
   if (!dryRun && !fs.existsSync(filePath)) {
     throw new KdpClientError(`File not found: ${filePath}`)
@@ -417,76 +402,40 @@ export async function uploadBookContentOnPage(
     await openContentPage(page, format, titleId)
   }
 
+  if (options.printSettings?.assignFreeIsbn) {
+    throw new KdpClientError('assignFreeIsbn is only possible through the publish wizard (publish:book).')
+  }
   if (options.printSettings && Object.keys(options.printSettings).length > 0) {
-    await fillPrintContentOnPage(page, options.printSettings)
+    const { skipped } = await fillPrintContentOnPage(page, options.printSettings)
+    if (skipped.length > 0) throw new KdpClientError(`The content page has no field for: ${skipped.join(', ')}. Nothing was saved.`)
     await page.waitForTimeout(2000)
   }
 
-  if (!dryRun) {
-    await revealContentUpload(page, fileType)
-  }
-
-  const selector = contentInputSelector(fileType)
-  const input = page.locator(selector).first()
-  const attached = await input.count().then((n) => n > 0).catch(() => false)
-
-  if (!attached) {
-    throw new KdpClientError(`Could not find ${fileType} file input on content page.`)
-  }
-
+  const result = { titleId, format, fileType }
   if (dryRun) {
-    return {
-      titleId,
-      format,
-      fileType,
-      dryRun: true,
-      uploaded: false,
-      errors: [],
-      book: null,
+    if (await page.locator(contentInputSelector(fileType)).count() === 0) {
+      throw new KdpClientError(`Could not find ${fileType} file input on content page.`)
     }
+    return { ...result, dryRun: true, uploaded: false, errors: [], book: null }
   }
 
-  await uploadFile(input, filePath)
-  await page.waitForTimeout(3000)
-
-  await page
-    .waitForFunction(
-      `() => {
-        const text = document.body.innerText || ''
-        return /success|uploaded|processing|completed/i.test(text)
-      }`,
-      { timeout: 300_000 },
-    )
-    .catch(() => {})
-
-  await clickSaveOnContentPage(page)
-
-  const parsePage = await page.context().newPage()
-  let refreshed: KdpBookMetadata | null = null
-  try {
-    refreshed = await fetchBookMetadata(page, parsePage, { titleId, format })
-  } finally {
-    await parsePage.close().catch(() => {})
-  }
-
-  if (refreshed) await patchBookInCache(refreshed)
-
-  const fileName = path.basename(filePath)
-  const uploaded =
-    refreshed &&
-    (fileType === 'interior'
-      ? refreshed.interiorFileName.includes(fileName.replace(/\.[^.]+$/, ''))
-      : refreshed.coverFileName.includes(fileName.replace(/\.[^.]+$/, '')))
-
-  return {
-    titleId,
-    format,
-    fileType,
-    dryRun: false,
-    uploaded: Boolean(uploaded),
-    errors: uploaded ? [] : ['Upload could not be verified from refreshed metadata.'],
-    book: refreshed,
-  }
+  const file = await sendFile(page, titleId, format, fileType, filePath)
+  await proveOutcome(`Saving ${file} for ${titleId} (${format})`, async () => {
+    await saveDraft(page, titleId, format)
+    const saved = await readSavedContentStatus(page, titleId, format)
+    const shown = fileType === 'interior' ? saved.interiorFileName : saved.coverFileName
+    expectSame(shown === file ? [] : [`KDP shows ${shown || 'no file'}`])
+    if (options.printSettings) {
+      const { printSettings } = options
+      expectSame(await onFreshPage(page, async (fresh) => {
+        await openSetupPage(fresh, format, titleId, 'content')
+        return printSettingMismatches(fresh, printSettings)
+      }))
+    }
+  })
+  const book = await onFreshPage(page, (parse) => fetchBookMetadata(page, parse, { titleId, format })).catch(() => null)
+  if (book) await patchBookInCache(book)
+  return { ...result, dryRun: false, uploaded: true, errors: [], book }
 }
 
 export async function uploadBookContent(
@@ -498,7 +447,7 @@ export async function uploadBookContent(
 ): Promise<KdpContentUploadResult> {
   return withKdpPage(
     async (page) => uploadBookContentOnPage(page, titleId, format, fileType, filePath, options),
-    { headless: false },
+    { headless: false, access: (options.dryRun ?? true) ? 'read' : 'draft' },
   )
 }
 
@@ -510,35 +459,12 @@ export async function uploadBookContentBatch(
     filePath: string
   }>,
   options: KdpContentUploadOptions = {},
-): Promise<{ results: KdpContentUploadResult[]; succeeded: number; failed: number }> {
-  const results: KdpContentUploadResult[] = []
-  for (let i = 0; i < uploads.length; i++) {
-    if (i > 0) await kdpThrottle()
-    try {
-      results.push(
-        await uploadBookContent(
-          uploads[i].titleId,
-          uploads[i].format,
-          uploads[i].fileType,
-          uploads[i].filePath,
-          options,
-        ),
-      )
-    } catch (e) {
-      results.push({
-        titleId: uploads[i].titleId,
-        format: uploads[i].format,
-        fileType: uploads[i].fileType,
-        dryRun: options.dryRun ?? false,
-        uploaded: false,
-        errors: [e instanceof Error ? e.message : 'Upload failed.'],
-        book: null,
-      })
-    }
-  }
-  return {
-    results,
-    succeeded: results.filter((r) => r.uploaded || (r.dryRun && r.errors.length === 0)).length,
-    failed: results.filter((r) => !r.uploaded && !r.dryRun).length,
-  }
+): Promise<{ results: KdpContentUploadResult[]; succeeded: number; failed: number; code?: string }> {
+  const dryRun = options.dryRun ?? true
+  const { results, code } = await runBatch(uploads,
+    (u) => uploadBookContent(u.titleId, u.format, u.fileType, u.filePath, options),
+    (u, error): KdpContentUploadResult =>
+      ({ titleId: u.titleId, format: u.format, fileType: u.fileType, dryRun, uploaded: false, errors: [error], book: null }))
+  const good = results.filter((r) => r.errors.length === 0 && (r.uploaded || r.dryRun)).length
+  return { results, succeeded: good, failed: results.length - good, code }
 }

@@ -6,8 +6,8 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { API_BASE as API, api, PUBLISH_TIMEOUT_MS, request } from './lib/apiClient.mjs'
 
-const API = (process.env.KDP_API_URL || 'http://localhost:3001').replace(/\/$/, '')
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 // Override with env vars for local e2e runs against your own KDP account.
@@ -42,12 +42,7 @@ async function test(name, fn) {
   }
 }
 
-async function json(pathname, options = {}) {
-  const res = await fetch(`${API}${pathname}`, options)
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-  return data
-}
+const json = (pathname, options = {}) => api(pathname, { timeoutMs: PUBLISH_TIMEOUT_MS, ...options })
 
 async function main() {
   console.log(`Testing KDP skill at ${API}\n`)
@@ -108,8 +103,7 @@ async function main() {
     await test('metadata update dry-run (details)', async () => {
       const d = await json('/api/kdp/metadata/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           titleId: PAPERBACK.titleId,
           format: PAPERBACK.format,
           dryRun: true,
@@ -117,7 +111,7 @@ async function main() {
             language: 'English',
             primaryAuthor: EXAMPLE_AUTHOR,
           },
-        }),
+        },
       })
       return { filled: d.filled, skipped: d.skipped }
     })
@@ -125,13 +119,12 @@ async function main() {
     await test('pricing update dry-run (paperback)', async () => {
       const d = await json('/api/kdp/pricing/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           titleId: PAPERBACK.titleId,
           format: 'paperback',
           dryRun: true,
           changes: { listPriceUsd: '8.99' },
-        }),
+        },
       })
       return { filled: d.filled }
     })
@@ -139,13 +132,12 @@ async function main() {
     await test('pricing update dry-run (kindle KDP Select)', async () => {
       const d = await json('/api/kdp/pricing/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           titleId: KINDLE.titleId,
           format: 'kindle',
           dryRun: true,
           changes: { royaltyPlan: '70', kdpSelect: true },
-        }),
+        },
       })
       return { filled: d.filled, skipped: d.skipped }
     })
@@ -153,14 +145,13 @@ async function main() {
     await test('content upload dry-run (interior)', async () => {
       const d = await json('/api/kdp/content/upload', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           titleId: PAPERBACK.titleId,
           format: 'paperback',
           fileType: 'interior',
           filePath: '/tmp/test-manuscript.pdf',
           dryRun: true,
-        }),
+        },
       })
       return { dryRun: d.dryRun }
     })
@@ -168,14 +159,13 @@ async function main() {
     await test('content upload dry-run (cover)', async () => {
       const d = await json('/api/kdp/content/upload', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           titleId: PAPERBACK.titleId,
           format: 'paperback',
           fileType: 'cover',
           filePath: '/tmp/test-cover.pdf',
           dryRun: true,
-        }),
+        },
       })
       return { dryRun: d.dryRun }
     })
@@ -183,13 +173,13 @@ async function main() {
     await test('categories update dry-run (browse nodes)', async () => {
       const d = await json('/api/kdp/categories/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           titleId: PAPERBACK.titleId,
           format: 'paperback',
+          dryRun: true,
           isAdultContent: false,
           categories: [{ browseNodeId: '3398' }, { browseNodeId: '3049' }],
-        }),
+        },
       })
       return { applied: d.applied, browseNodeIds: d.browseNodeIds?.length }
     })
@@ -197,8 +187,7 @@ async function main() {
     await test('publish wizard dry-run (existing title)', async () => {
       const d = await json('/api/kdp/publish', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           format: 'paperback',
           titleId: PAPERBACK.titleId,
           dryRun: true,
@@ -209,26 +198,24 @@ async function main() {
           },
           categories: [{ browseNodeId: '3398' }],
           pricing: { listPriceUsd: '8.99' },
-        }),
+        },
       })
       return { steps: d.steps?.map((s) => s.step), titleId: d.titleId }
     })
 
     await test('download date-range report', async () => {
-      const res = await fetch(`${API}/api/kdp/reports/download`, {
+      const res = await request('/api/kdp/reports/download', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ startMonth: '2026-05', endMonth: '2026-06' }),
+        body: { startMonth: '2026-05', endMonth: '2026-06' },
       })
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}))
-        throw new Error(data.error || `HTTP ${res.status}`)
+        throw new Error(res.json().error || `HTTP ${res.status}`)
       }
-      const buf = Buffer.from(await res.arrayBuffer())
+      const buf = res.buffer
       const outPath = path.join(repoRoot, 'output', 'test-e2e-range.xlsx')
       await fs.mkdir(path.dirname(outPath), { recursive: true })
       await fs.writeFile(outPath, buf)
-      return { bytes: buf.length, months: res.headers.get('x-kdp-months-downloaded') }
+      return { bytes: buf.length, months: res.headers['x-kdp-months-downloaded'] }
     })
   }
 

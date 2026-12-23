@@ -1,14 +1,17 @@
-import { uploadFile } from '../server/src/uploadQuota.js'
 /** One modern print upload. No processing retries, preview approval, or publication. */
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import type { Page } from 'playwright'
+import type { Locator, Page } from 'playwright'
 import { withKdpPage, setupPageUrl } from '../server/src/kdpMetadata.js'
-import { fetchPrintSetupContent } from '../server/src/kdpPrintContent.js'
+import { fetchPrintSetupContent, type ParsedPrintContent } from '../server/src/kdpPrintContent.js'
 import { kdpGoto } from '../server/src/kdpHttp.js'
 import { kdpThrottle } from '../server/src/kdpRateLimit.js'
+import { saveDraft } from '../server/src/kdpUiHelpers.js'
+import type { KdpBookFormat } from '../server/src/metadataStore.js'
+import { uploadFile } from '../server/src/uploadQuota.js'
+import { expectSame, proveOutcome } from '../server/src/writeGate.js'
 
 export function printUploadInput(page: Page, fileType: 'interior' | 'cover') {
   const button = page.getByRole('button',{name:fileType === 'interior' ? 'Upload manuscript' : 'Upload your cover file',exact:true})
@@ -38,6 +41,46 @@ async function withUploadDisplay<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+type PrintSettings = Pick<ParsedPrintContent,'trimSize'|'bleed'|'inkAndPaper'>
+const wrongSettings = (shown: PrintSettings, expected: PrintSettings): string[] => (['trimSize','bleed','inkAndPaper'] as const)
+  .filter(key => shown[key] !== expected[key]).map(key => `Print setting mismatch: ${key}, got ${JSON.stringify(shown[key])}`)
+
+/** Send the file once and save the draft. Returns only when KDP's own data names exactly this file. */
+export async function sendPrintFile(page: Page, fileInput: Locator, spec: {
+  titleId: string; format: KdpBookFormat; fileType: 'interior'|'cover'; filePath: string; expected: PrintSettings; confirmAiDisclosure?: boolean
+}): Promise<ParsedPrintContent> {
+  const { titleId, format, fileType, filePath, expected } = spec
+  const assetType = fileType === 'interior' ? 'KDP_PRINT_BOOK_PUBLISHER_INTERIOR' : 'KDP_PRINT_BOOK_PUBLISHER_COVER'
+  const before = await fetchPrintSetupContent(page, titleId, format)
+  const shownNow = (fileType === 'interior' ? before?.interiorFileName : before?.coverFileName) ?? ''
+  const transferred = page.waitForResponse(r => r.request().method() === 'PUT' && new URL(r.url()).pathname.endsWith(`/${assetType}`),{timeout:60000})
+  transferred.catch(()=>{}) // awaited below, unless the upload does not start
+  const { file } = await uploadFile(fileInput, filePath, fileType, titleId, format, shownNow)
+  return proveOutcome(`Upload of ${file} to ${titleId} (${format})`, async () => {
+    const transfer = await transferred
+    if (!transfer.ok()) throw Error(`KDP file transfer failed (${transfer.status()})`)
+    // Upload completion is distinct from background PDF processing. Let KDP finish
+    // uploading bytes, then persist draft. Read content:status separately.
+    await page.getByText(file,{exact:false}).first().waitFor({timeout:60000})
+    if (spec.confirmAiDisclosure) {
+      const confirmation = page.getByRole('checkbox',{name:'By clicking this, I confirm that my answers are accurate',exact:true})
+      if (await confirmation.count() === 1 && await confirmation.getAttribute('aria-checked') === 'false') await confirmation.click()
+    }
+    await page.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(b=>b.textContent?.trim()==='Save as Draft'&&!b.disabled),null,{timeout:20000})
+    await kdpThrottle()
+    const savedResponse = page.waitForResponse(r => r.request().method()==='POST' && /save|setup-page/i.test(new URL(r.url()).pathname),{timeout:30000})
+    savedResponse.catch(()=>{})
+    await saveDraft(page, titleId, format)
+    const response = await savedResponse
+    if (!response.ok()) throw Error(`KDP draft save failed (${response.status()})`)
+    const after = await fetchPrintSetupContent(page,titleId,format)
+    if (!after) throw Error('KDP shows no print data')
+    const shown = fileType === 'interior' ? after.interiorFileName : after.coverFileName
+    expectSame([...(shown === file ? [] : [`KDP shows ${shown || 'no file'}`]), ...wrongSettings(after, expected)])
+    return after
+  })
+}
+
 async function main() {
   const [specPath] = process.argv.slice(2).filter(x => !x.startsWith('--'))
   if (!specPath) throw Error('Usage: upload:print-content -- spec.json [--dry-run]')
@@ -53,8 +96,8 @@ async function main() {
     page.setDefaultTimeout(30000)
     const before = await fetchPrintSetupContent(page, titleId, format)
     if (!before) throw Error('Modern print setup unavailable; use legacy upload endpoint.')
-    for (const key of ['trimSize','bleed','inkAndPaper'] as const)
-      if (before[key] !== expected[key]) throw Error(`Print setting mismatch: ${key}, got ${JSON.stringify(before[key])}`)
+    const wrong = wrongSettings(before, expected)
+    if (wrong.length > 0) throw Error(wrong.join('; '))
     await kdpGoto(page, setupPageUrl(format,titleId,'content'), {waitUntil:'domcontentloaded',timeout:30000})
     if (/\/ap\/|signin|captcha|robotcheck/i.test(page.url()) || await page.locator('#captchacharacters').count()) throw Error('Authentication or CAPTCHA requires user handoff.')
     const {button,fileInput} = printUploadInput(page,fileType)
@@ -81,35 +124,8 @@ async function main() {
         console.log(JSON.stringify({requestPath:u.pathname,status:r.status(),method:r.request().method()}))
     })
     await kdpThrottle()
-    const assetType = fileType === 'interior' ? 'KDP_PRINT_BOOK_PUBLISHER_INTERIOR' : 'KDP_PRINT_BOOK_PUBLISHER_COVER'
-    const transferred = page.waitForResponse(r => r.request().method() === 'PUT' && new URL(r.url()).pathname.endsWith(`/${assetType}`),{timeout:60000})
-    await uploadFile(fileInput, filePath)
-    const transferResponse = await transferred
-    if (!transferResponse.ok()) throw Error(`KDP file transfer failed (${transferResponse.status()}). No retry performed.`)
-    // Upload completion is distinct from background PDF processing. Let KDP finish
-    // uploading bytes, then persist draft. Read content:status separately.
-    try { await page.getByText(path.basename(filePath),{exact:false}).first().waitFor({timeout:60000}) }
-    catch (error) {
-      console.log(JSON.stringify({after:await fetchPrintSetupContent(page,titleId,format),visibleText:(await page.locator('body').innerText()).slice(-9000)}))
-      throw error
-    }
-    if (spec.confirmAiDisclosure) {
-      const confirmation = page.getByRole('checkbox',{name:'By clicking this, I confirm that my answers are accurate',exact:true})
-      if (await confirmation.count() === 1 && await confirmation.getAttribute('aria-checked') === 'false') await confirmation.click()
-    }
-    const save = page.getByRole('button',{name:'Save as Draft',exact:true})
-    await save.waitFor({state:'visible'})
-    await page.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(b=>b.textContent?.trim()==='Save as Draft'&&!b.disabled),null,{timeout:20000})
-    await kdpThrottle()
-    const savedResponse = page.waitForResponse(r => r.request().method()==='POST' && /save|setup-page/i.test(new URL(r.url()).pathname),{timeout:30000})
-    await save.click()
-    const response = await savedResponse
-    console.log(JSON.stringify({saveHttpStatus:response.status(),savePath:new URL(response.url()).pathname}))
-    if (!response.ok()) throw Error(`KDP draft save failed (${response.status()}). No retry performed.`)
-    const after = await fetchPrintSetupContent(page,titleId,format)
-    console.log(JSON.stringify({after}))
-    if (after?.[fileType === 'interior' ? 'interiorFileName' : 'coverFileName'] !== path.basename(filePath)) throw Error('KDP did not persist uploaded filename. No retry performed.')
-  },{headless:false}))
+    console.log(JSON.stringify({after:await sendPrintFile(page,fileInput,spec)}))
+  },{headless:false,access:dryRun?'read':'draft'}))
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href)
   main().catch(e=>{console.error(e instanceof Error?e.message:String(e));process.exitCode=1})

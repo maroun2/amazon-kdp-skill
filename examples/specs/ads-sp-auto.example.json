@@ -1,0 +1,12 @@
+{
+  "entityId": "ENTITYEXAMPLE00",
+  "asin": "B0EXAMPLE1",
+  "campaignName": "auto example book",
+  "dailyBudget": "25.00",
+  "defaultBid": "1.50",
+  "placements": { "topOfSearch": 20, "restOfSearch": 0, "productPages": 0 },
+  "targeting": "automatic",
+  "biddingStrategy": "down_only",
+  "adFormat": "standard",
+  "draftId": ""
+}

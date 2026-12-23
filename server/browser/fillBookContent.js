@@ -84,13 +84,14 @@
 
   if (changes.hasPublisherBarcode !== undefined) {
     const val = changes.hasPublisherBarcode ? 'true' : 'false'
-    setHidden('data[print_book][has_publisher_barcode]', val)
+    const stored = setHidden('data[print_book][has_publisher_barcode]', val)
     const check = document.getElementById('data-print-book-has-publisher-barcode')
     if (check) {
       check.checked = changes.hasPublisherBarcode
       dispatch(check)
     }
-    filled.push('hasPublisherBarcode')
+    if (stored || check) filled.push('hasPublisherBarcode')
+    else skipped.push('hasPublisherBarcode')
   }
 
   const setSelectById = (id, value) => {
@@ -101,54 +102,22 @@
     return true
   }
 
-  if (changes.aiTextAmount !== undefined) {
-    setSelectById('generative-ai-questionnaire-text', changes.aiTextAmount)
-    setHidden(
-      'data[print_book][generative_ai_questionnaire][text][amount_and_editing]',
-      changes.aiTextAmount,
-    )
-    filled.push('aiTextAmount')
+  // Each answer has a hidden field that KDP saves; the select only shows it.
+  const QUESTIONNAIRE = 'data[print_book][generative_ai_questionnaire]'
+  const answers = {
+    aiTextAmount: ['[text][amount_and_editing]', 'generative-ai-questionnaire-text'],
+    aiTextTool: ['[text][tools][0]'],
+    aiImagesAmount: ['[images][amount_and_editing]', 'generative-ai-questionnaire-images'],
+    aiImagesTool: ['[images][tools][0]'],
+    aiTranslationsAmount: ['[translations][amount_and_editing]', 'generative-ai-questionnaire-translations'],
+    containsAiContent: ['[contains_ai_content]'],
   }
-  if (changes.aiTextTool !== undefined) {
-    setHidden(
-      'data[print_book][generative_ai_questionnaire][text][tools][0]',
-      changes.aiTextTool,
-    )
-    filled.push('aiTextTool')
-  }
-  if (changes.aiImagesAmount !== undefined) {
-    setSelectById('generative-ai-questionnaire-images', changes.aiImagesAmount)
-    setHidden(
-      'data[print_book][generative_ai_questionnaire][images][amount_and_editing]',
-      changes.aiImagesAmount,
-    )
-    filled.push('aiImagesAmount')
-  }
-  if (changes.aiImagesTool !== undefined) {
-    setHidden(
-      'data[print_book][generative_ai_questionnaire][images][tools][0]',
-      changes.aiImagesTool,
-    )
-    filled.push('aiImagesTool')
-  }
-  if (changes.aiTranslationsAmount !== undefined) {
-    setSelectById('generative-ai-questionnaire-translations', changes.aiTranslationsAmount)
-    setHidden(
-      'data[print_book][generative_ai_questionnaire][translations][amount_and_editing]',
-      changes.aiTranslationsAmount,
-    )
-    filled.push('aiTranslationsAmount')
-  }
-  if (changes.containsAiContent !== undefined) {
-    setHidden(
-      'data[print_book][generative_ai_questionnaire][contains_ai_content]',
-      changes.containsAiContent ? 'YES' : 'NO',
-    )
-    filled.push('containsAiContent')
-  }
-
-  if (changes.assignFreeIsbn) {
-    filled.push('assignFreeIsbn')
+  for (const [name, [field, select]] of Object.entries(answers)) {
+    if (changes[name] === undefined) continue
+    const value = typeof changes[name] === 'boolean' ? (changes[name] ? 'YES' : 'NO') : changes[name]
+    if (select) setSelectById(select, value)
+    if (setHidden(QUESTIONNAIRE + field, value)) filled.push(name)
+    else skipped.push(name)
   }
 
   return { filled, skipped }
