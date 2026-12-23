@@ -6,7 +6,7 @@ import { atomicPrivateJson, withPrivateLock } from './privateState.js'
 import { proveOutcome, requireDraftAccess } from './writeGate.js'
 import { requireBookPage } from './kdpUiHelpers.js'
 import type { KdpBookFormat } from './metadataStore.js'
-import { type FileIdentity, recordUploadedFile, stageFile } from './uploadLedger.js'
+import { type FileIdentity, noteUploadOfRun, recordUploadedFile, stageFile } from './uploadLedger.js'
 
 export const UPLOAD_LIMIT = 20
 export const UPLOAD_WINDOW_MS = 60 * 60 * 1000
@@ -35,14 +35,15 @@ export async function reserveUpload(): Promise<void> {
  * Every upload goes through here: draft access, hourly quota, then a record of what
  * was sent. Returns the name KDP must show for it. The caller has to prove that.
  */
-export async function uploadFile(input: Locator, filePath: string, kind: 'interior' | 'cover', titleId: string, format: KdpBookFormat): Promise<FileIdentity> {
+export async function uploadFile(input: Locator, filePath: string, kind: 'interior' | 'cover', titleId: string, format: KdpBookFormat, shownNow: string): Promise<FileIdentity> {
   requireDraftAccess(input.page(), 'upload a file')
   requireBookPage(input.page(), titleId, format)
-  const staged = await stageFile(filePath)
+  const staged = await stageFile(filePath, shownNow)
   try { await reserveUpload() } catch (e) { await staged.remove(); throw e }
   // The browser may read the copy until the upload is over.
   input.page().context().once('close', () => void staged.remove())
   await recordUploadedFile(titleId, format, kind, staged.identity)
   await proveOutcome(`Upload of ${staged.identity.file}`, () => input.setInputFiles(staged.path))
+  noteUploadOfRun(input.page().context(), titleId, format, kind, staged.identity)
   return staged.identity
 }

@@ -3,6 +3,7 @@ import { constants, createReadStream } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { SESSION_DIR } from './config.js'
+import type { BrowserContext } from 'playwright'
 import { atomicPrivateJson, withPrivateLock } from './privateState.js'
 
 /**
@@ -28,9 +29,11 @@ export async function identifyFile(filePath: string): Promise<FileIdentity> {
 
 /**
  * A private copy under that name. The browser reads it while uploading, so a file
- * replaced meanwhile cannot get through: what was hashed is what is sent.
+ * replaced meanwhile cannot get through: what was hashed is what is sent. A file that
+ * already has the name that KDP shows now gets a new one, or the name would not tell whether
+ * this upload arrived.
  */
-export async function stageFile(filePath: string): Promise<{ path: string; identity: FileIdentity; remove: () => Promise<void> }> {
+export async function stageFile(filePath: string, shownNow = ''): Promise<{ path: string; identity: FileIdentity; remove: () => Promise<void> }> {
   await fs.mkdir(SESSION_DIR, { recursive: true, mode: 0o700 })
   // Copies of a run that crashed.
   for (const name of await fs.readdir(SESSION_DIR)) {
@@ -45,11 +48,23 @@ export async function stageFile(filePath: string): Promise<{ path: string; ident
     await fs.copyFile(filePath, copy, constants.COPYFILE_FICLONE)
     await fs.chmod(copy, 0o600)
     const identity = await identifyFile(copy)
+    if (plainFileName(shownNow) === identity.file) identity.file = identity.file.replace(/(\.[^.]*)?$/, `-r${crypto.randomBytes(3).toString('hex')}$1`)
     const staged = path.join(dir, identity.file)
     await fs.rename(copy, staged)
     return { path: staged, identity, remove }
   } catch (e) { await remove(); throw e }
 }
+
+/** The name without the mark of a file that was sent again. */
+export const plainFileName = (file: string): string => file.replace(/-r[0-9a-f]{6}(?=\.[^.]*$)/, '')
+
+const sentInThisRun = new WeakMap<BrowserContext, Map<string, FileIdentity>>()
+export function noteUploadOfRun(context: BrowserContext, titleId: string, format: string, kind: string, file: FileIdentity): void {
+  sentInThisRun.set(context, (sentInThisRun.get(context) ?? new Map()).set(keyOf(titleId, format, kind), file))
+}
+/** What this very run uploaded. The ledger cannot say whether a file was replaced since an earlier run. */
+export const uploadOfRun = (context: BrowserContext, titleId: string, format: string, kind: string): FileIdentity | null =>
+  sentInThisRun.get(context)?.get(keyOf(titleId, format, kind)) ?? null
 
 async function read(): Promise<Ledger> {
   try {

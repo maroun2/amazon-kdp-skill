@@ -21,9 +21,12 @@ import { runWithRecovery, type RecoveryAttempt } from './kdpRecovery.js'
 import {
   approvePrintProof,
   type ContentFileStatus,
+  filesNotFromThisRun,
+  isFailed,
   isPricingOpen,
   isSuccess,
   readContentFileStatus,
+  readProofIntent,
   readSavedContentStatus,
   selectPdfCoverUploadOption,
   waitForContentFileStatus,
@@ -143,7 +146,9 @@ async function sendFile(page: Page, titleId: string, format: KdpBookFormat, kind
   await dismissKdpOverlays(page)
   const input = page.locator(contentInputSelector(kind)).first()
   await input.waitFor({ state: 'attached', timeout: 30_000 })
-  const { file } = await uploadFile(input, filePath, kind, titleId, format)
+  const before = await readSavedContentStatus(page, titleId, format)
+  const shownNow = kind === 'interior' ? before.interiorFileName : before.coverFileName
+  const { file } = await uploadFile(input, filePath, kind, titleId, format, shownNow)
   await proveOutcome(`Upload of ${file} to ${titleId}`, async () => {
     await page.waitForFunction(
       ({ field, name }) => [...document.querySelectorAll<HTMLInputElement>(`input[name$="[${field}][source_file_name]"]`)].some((el) => el.value.trim() === name) ||
@@ -172,7 +177,7 @@ export async function needsUpload(
   const wanted = await identifyFile(filePath)
   const onPage = kind === 'interior' ? status.interiorFileName : status.coverFileName
   const sent = await lastUploadedFile(titleId, format, kind)
-  return onPage !== wanted.file || sent?.sha256 !== wanted.sha256
+  return onPage !== sent?.file || sent.sha256 !== wanted.sha256
 }
 
 async function revealContentUpload(page: Page, fileType: 'interior' | 'cover'): Promise<void> {
@@ -231,7 +236,7 @@ export async function assignFreeKdpIsbn(page: Page, titleId: string, format: Kdp
       if (isbn) return isbn
       if (look === 3) throw new Error('the content page shows no ISBN')
     }
-  })
+  }, page)
 }
 
 export type CompletePrintContentSpec = {
@@ -311,7 +316,9 @@ async function completePrintContentOnce(
   if (isSuccess(status.manuscriptStatus) && isSuccess(status.coverStatus)) {
     try {
       // Open pricing means KDP already has an approved proof, unless files are new.
-      if (pendingFiles.length > 0 || !(await isPricingOpen(page, titleId, format))) await approvePrintProof(page)
+      if (pendingFiles.length > 0 || !(await isPricingOpen(page, titleId, format))) {
+        await approveProofOfFiles(page, titleId, format, spec)
+      }
       proof = { state: 'approved' }
     } catch (e) {
       if (!(e instanceof ApprovalRequiredError)) throw e
@@ -319,6 +326,35 @@ async function completePrintContentOnce(
     }
   }
   return { changed, isbn: status.isbn || null, proof }
+}
+
+/**
+ * Approve the print proof of these two files. KDP shows their names but nothing about
+ * their content, so those that this run has not uploaded are uploaded again first.
+ * Without an approval it throws ApprovalRequiredError before anything is sent.
+ */
+export async function approveProofOfFiles(page: Page, titleId: string, format: KdpBookFormat, paths: { interiorPath: string; coverPath: string }): Promise<void> {
+  requireDraftAccess(page, 'approve the print proof')
+  const intent = await readProofIntent(page, titleId, format)
+  await peekApproval(intent)
+  const files = (await filesNotFromThisRun(page, titleId, format)).map((kind) => [kind, kind === 'cover' ? paths.coverPath : paths.interiorPath] as const)
+  for (const [kind, file] of files) {
+    if (!file) throw new KdpClientError(`Print proof not approved: the ${kind} has to be uploaded again first, and no file was given for it.`)
+    if ((await identifyFile(file)).sha256 !== (intent.values[kind] as { sha256: string }).sha256) {
+      throw new KdpClientError(`Print proof not approved: ${file} is not the approved ${kind}.`)
+    }
+  }
+  for (const [kind, file] of files) await uploadBookContentOnPage(page, titleId, format, kind, file, { dryRun: false })
+  // This run has to see it through: the next one would have to upload the files again.
+  for (let look = 0; files.length > 0; look++) {
+    const status = await readSavedContentStatus(page, titleId, format)
+    const states = [status.manuscriptStatus, status.coverStatus]
+    if (states.every(isSuccess)) break
+    if (states.some(isFailed) || look === 60) throw new KdpClientError(`Print proof not approved: KDP has not processed the files (interior ${states[0] || 'unknown'}, cover ${states[1] || 'unknown'}).`)
+    await page.waitForTimeout(15_000)
+  }
+  await openContentPage(page, format, titleId)
+  await approvePrintProof(page)
 }
 
 /** Save files and print settings, and say what is still missing. Throws unless a fresh page shows them. */

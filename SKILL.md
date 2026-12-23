@@ -120,7 +120,7 @@ Global rate limit (random 4-10s before every request)
 | Unpublish live title | `POST /api/kdp/titles/unpublish` |
 | Delete draft | `POST /api/kdp/titles/delete` |
 | Archive title | `POST /api/kdp/titles/archive` |
-| Approve print proof | `npm run approve-proof -- TITLE_ID FORMAT` |
+| Approve print proof | `npm run approve-proof -- TITLE_ID FORMAT INTERIOR.pdf COVER.pdf` |
 | Recovery learnings | `GET /api/kdp/recovery/learnings` |
 
 Always **dry-run one book** before live writes on additional books. Everything is a dry run unless

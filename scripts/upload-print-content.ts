@@ -51,9 +51,11 @@ export async function sendPrintFile(page: Page, fileInput: Locator, spec: {
 }): Promise<ParsedPrintContent> {
   const { titleId, format, fileType, filePath, expected } = spec
   const assetType = fileType === 'interior' ? 'KDP_PRINT_BOOK_PUBLISHER_INTERIOR' : 'KDP_PRINT_BOOK_PUBLISHER_COVER'
+  const before = await fetchPrintSetupContent(page, titleId, format)
+  const shownNow = (fileType === 'interior' ? before?.interiorFileName : before?.coverFileName) ?? ''
   const transferred = page.waitForResponse(r => r.request().method() === 'PUT' && new URL(r.url()).pathname.endsWith(`/${assetType}`),{timeout:60000})
   transferred.catch(()=>{}) // awaited below, unless the upload does not start
-  const { file } = await uploadFile(fileInput, filePath, fileType, titleId, format)
+  const { file } = await uploadFile(fileInput, filePath, fileType, titleId, format, shownNow)
   return proveOutcome(`Upload of ${file} to ${titleId} (${format})`, async () => {
     const transfer = await transferred
     if (!transfer.ok()) throw Error(`KDP file transfer failed (${transfer.status()})`)

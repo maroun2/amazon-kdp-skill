@@ -175,6 +175,9 @@ export function summarize(intent: ApprovalIntent): string {
   }
   walk(intent.values, '')
   if (intent.action === 'publish') lines.push('  "not checked" means the page did not show the value. It goes live as it is, like anything not listed.')
+  if (intent.action === 'approve-proof') {
+    lines.push('  "not verified" means that KDP shows the name of the file, but nothing about its content. So both files are uploaded again directly before the proof is approved.')
+  }
   if (lines.length === 1) lines.push('  (no values: the action applies to the book as it is)')
   return lines.join('\n')
 }
