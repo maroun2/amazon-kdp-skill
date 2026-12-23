@@ -322,6 +322,8 @@ test('scripts: documented usage works with the token file, over IPv6 too, and pr
   const url = { KDP_API_URL: `http://[::1]:${(v6.address() as { port: number }).port}` }
   const spec = path.join(dir, 'spec.json')
   await fs.writeFile(spec, JSON.stringify({ format: 'paperback', titleId: 'B0FAKE0003', dryRun: false }))
+  const held = path.join(dir, 'held.json')
+  await fs.writeFile(held, JSON.stringify({ dryRun: true, updates: [{ titleId: 'B0FAKE0003', format: 'paperback', changes: { title: 'T' } }] }))
   const updates = path.join(dir, 'updates.json')
   await fs.writeFile(updates, JSON.stringify({ dryRun: false, updates: [{ titleId: 'B0FAKE0003', format: 'paperback', changes: { title: 'T' } }] }))
   try {
@@ -332,6 +334,7 @@ test('scripts: documented usage works with the token file, over IPv6 too, and pr
       [['scripts/kdp-cli.mjs', 'publish', spec], '/api/kdp/publish', true],
       [['scripts/update-kdp-metadata.mjs', updates], '/api/kdp/metadata/update', true],
       [['scripts/update-kdp-metadata.mjs', updates, '--live'], '/api/kdp/metadata/update', false],
+      [['scripts/update-kdp-metadata.mjs', held, '--live'], '/api/kdp/metadata/update', true],
       [['scripts/kdp-cli.mjs', 'title-create', 'paperback'], '/api/kdp/titles/create', true],
       [['scripts/kdp-cli.mjs', 'title-delete', 'B0FAKE0003', 'paperback'], '/api/kdp/titles/delete', undefined],
       [['scripts/kdp-cli.mjs', 'api', 'POST', '/api/kdp/pricing/update', '{"dryRun":true}'], '/api/kdp/pricing/update', true],
@@ -369,6 +372,13 @@ test('client: the token never goes to a stranger on the port, nor over plain htt
     assert.match(r.err, /does not know this user's API token/)
     assert.equal(headers.length, 1, 'only the challenge was sent')
     assert.equal(headers[0].authorization, undefined)
+    // A program on ::1 is not reached through the name "localhost".
+    const other = http.createServer((req, res) => { headers.push(req.headers); res.end('{}') })
+    await new Promise<void>((r) => other.listen(0, '::1', r))
+    const named = await run(['scripts/kdp-cli.mjs', 'status'], { KDP_API_URL: `http://localhost:${(other.address() as { port: number }).port}` })
+    await new Promise<void>((r) => other.close(() => r()))
+    assert.match(named.err, /No KDP server at http:\/\/127\.0\.0\.1/)
+    assert.equal(headers.length, 1)
     const far = await run(['scripts/kdp-cli.mjs', 'status'], { KDP_API_URL: 'http://192.0.2.1:3001' })
     assert.match(far.err, /plain http/)
   } finally { await new Promise<void>((r) => squatter.close(() => r())) }

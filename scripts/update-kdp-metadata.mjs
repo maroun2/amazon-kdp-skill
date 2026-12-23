@@ -6,7 +6,7 @@
  *   npm run update:metadata -- updates.json --live   save the drafts
  *
  * updates.json: { "updates": [ { "titleId": "...", "format": "paperback", "changes": { ... } } ] }
- * "dryRun" in the file is ignored; only --live saves.
+ * "dryRun": true in the file keeps it a dry run, also with --live.
  */
 import fs from 'node:fs/promises'
 import { api, PUBLISH_TIMEOUT_MS } from './lib/apiClient.mjs'
@@ -24,7 +24,7 @@ async function main() {
   if (!Array.isArray(updates) || updates.length === 0) {
     throw new Error('JSON must contain an "updates" array with at least one entry.')
   }
-  const dryRun = !args.includes('--live')
+  const dryRun = !args.includes('--live') || raw.dryRun === true
   const single = updates.length === 1 && !raw.forceBatch
   const data = await api(single ? '/api/kdp/metadata/update' : '/api/kdp/metadata/update/batch', {
     method: 'POST',
@@ -34,7 +34,7 @@ async function main() {
     timeoutMs: PUBLISH_TIMEOUT_MS,
   })
   console.log(JSON.stringify(data, null, 2))
-  if (dryRun) console.error('Dry run: nothing was saved. Add --live to save.')
+  if (dryRun) console.error(`Dry run: nothing was saved. ${args.includes('--live') ? 'Remove "dryRun": true from the file' : 'Add --live'} to save.`)
 }
 
 main().catch((e) => {

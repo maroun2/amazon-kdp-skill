@@ -80,6 +80,7 @@ Why a token on loopback, where no other machine can connect:
   nothing there, since that user can send any header. Only the token stops them.
 - **Another program that took the port first** would receive your token. So the client asks the
   server to prove that it knows the token (a keyed hash over a random challenge) before sending it.
+  This does not help if that program can pass the question on to your real server on another port.
 
 If the token file is ever readable by others, the server replaces it at the next start.
 
@@ -132,9 +133,9 @@ There is no switch that turns off the token, the approvals or the write gate.
 
 - The write gate recognises buttons by their English labels and by KDP's element ids. Set the KDP
   site language to English.
-- In draft mode it stops clicks, key presses and form submits, and direct calls through
-  Playwright's request API. It does not stop code that builds a raw request inside a page with
-  `fetch()`. Nothing in this repo does that.
+- In draft mode it stops clicks and key presses on such buttons, form submits through them, and
+  direct calls through Playwright's request API. It does not stop code inside a page that sends a
+  request without a button, by `fetch()` or `form.submit()`. Nothing in this repo does that.
 - KDP does not show the content of an uploaded file. A proof approval for a file that was not
   uploaded by this tool is bound to its name only.
 - The tests use local pages that imitate KDP. They cannot notice when Amazon changes a page.

@@ -14,7 +14,10 @@ import https from 'node:https'
 import path from 'node:path'
 import { sessionDir } from './sessionPaths.mjs'
 
-export const API_BASE = (process.env.KDP_API_URL || 'http://127.0.0.1:3001').replace(/\/+$/, '')
+// "localhost" can mean ::1 or 127.0.0.1. The server listens on 127.0.0.1, and another
+// program could sit on ::1 and pass the handshake on to it.
+export const API_BASE = (process.env.KDP_API_URL || 'http://127.0.0.1:3001')
+  .replace(/\/+$/, '').replace(/^http:\/\/localhost(?=[:/]|$)/i, 'http://127.0.0.1')
 
 /** Server requests are throttled one by one, so a long run can take this long. */
 export const PUBLISH_TIMEOUT_MS = 1_200_000

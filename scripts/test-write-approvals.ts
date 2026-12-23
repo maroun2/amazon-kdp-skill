@@ -16,6 +16,7 @@ const { archiveTitleOnPage, deleteTitleOnPage, unpublishTitleOnPage } = await im
 const { publishBookOnPage, publishIntent, publishOnPage } = await import('../server/src/kdpPublish.js')
 const { approvePrintProof, proofIntent } = await import('../server/src/kdpContentWait.js')
 const { completePrintContentOnPage } = await import('../server/src/kdpContentUpdate.js')
+const { pressIrreversible } = await import('../server/src/writeGate.js')
 const { recordUploadedFile } = await import('../server/src/uploadLedger.js')
 
 const approve = async (intent: Intent, ttlMs?: number) => approveRequest((await requestApproval(intent)).code, ttlMs)
@@ -193,6 +194,27 @@ describe('approvals at the click', { concurrency: 4 }, () => {
       assert.equal(writes().includes('approve-proof'), false)
       assert.ok(writes().every((w) => w === 'save-pricing'), writes().join())
     })
+  })
+
+  test('the click itself checks the approval, whatever its caller did, and spends it once', async () => {
+    const cases = [
+      { intent: { ...simple('publish'), values: { price: '1.23' } }, control: PUBLISH, label: /^save and publish$/i, sends: 'publish' },
+      { intent: { ...simple('approve-proof'), values: { interior: 'a' } }, control: button('approve-it', 'Approve', 'approve-proof'), label: /^approve$/i, sends: 'approve-proof' },
+    ]
+    for (const { intent, control, label, sends } of cases) {
+      await on('draft', { '/pricing': pricingPage(control) }, async ({ page, writes }) => {
+        await page.goto(setupPageUrl('paperback', TITLE, 'pricing'))
+        const press = () => pressIrreversible(page, intent, { control: page.getByRole('button', { name: label }), label })
+        await assert.rejects(press(), needsApproval)
+        assert.deepEqual(writes(), [], 'nothing sent without an approval')
+        await approve(intent)
+        await press()
+        await page.waitForTimeout(50)
+        assert.deepEqual(writes(), [sends])
+        await assert.rejects(press(), needsApproval)
+        assert.deepEqual(writes(), [sends], 'nothing sent the second time')
+      })
+    }
   })
 
   test('two processes racing for one approval: one wins', async () => {
