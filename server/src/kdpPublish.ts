@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import type { Page } from 'playwright'
 import { type ApprovalIntent, canonicalJson, peekApproval, requestApproval } from './approvals.js'
-import { NOT_CHECKED, onFreshPage, openSetupPage, readSavedDraft, waitForFormatStatus } from './bookState.js'
+import { NOT_CHECKED, onFreshPage, readSavedDraft, requireDetailsForm, waitForFormatStatus } from './bookState.js'
 import { KdpAuthError, KdpClientError } from './kdpClient.js'
 import {
   type KdpCategorySpec,
@@ -419,9 +419,9 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
   }
 }
 
-/** A new title is there when KDP opens it on a page loaded for that, not when an address names it. */
+/** A new title is there when a page loaded for that shows its details form, not when an address names it. */
 const proveCreated = (page: Page, format: KdpBookFormat, titleId: string): Promise<void> =>
-  proveOutcome(`Creating the ${format} title ${titleId}`, () => onFreshPage(page, (fresh) => openSetupPage(fresh, format, titleId, 'details')))
+  proveOutcome(`Creating the ${format} title ${titleId}`, () => onFreshPage(page, (fresh) => requireDetailsForm(fresh, titleId, format)))
 
 /** Returns 'new' while KDP has not given the title an id; then there is nothing to prove yet. */
 async function createProvenTitle(page: Page, format: KdpBookFormat): Promise<string> {

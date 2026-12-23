@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { after, describe, test } from 'node:test'
-import { button, closeAll, type FakeBook, type Fixture, OTHER, PUBLISH, shell, TITLE, withBook } from './lib/kdpFixture.js'
+import { button, closeAll, detailsPage, type FakeBook, type Fixture, OTHER, PUBLISH, shell, TITLE, withBook } from './lib/kdpFixture.js'
 import { approved, type Coded, knownFiles, needsApproval, request, unknown } from './lib/outcomes.js'
 
 const { approveRequest, listApprovals } = await import('../server/src/approvals.js')
@@ -49,6 +49,18 @@ describe('the click sends what was approved', () => {
         const { error } = await publishAfter(f, price, { buttons: onPrice(`addEventListener('${event}', () => { price.value = '19.99' }, true)`) })
         assert.equal(error?.code, 'write_blocked', error?.stack)
         assert.match(error!.message, /price.*19\.99.*approved/)
+        assert.deepEqual(f.writes(), [])
+        assert.equal(f.book.status, 'Draft')
+      })
+    }
+  })
+
+  test('publish: a changed price is stopped in whatever way it is written', async () => {
+    for (const [i, typed] of ['1,299.00', '1e3'].entries()) {
+      const price = `5.6${i}`
+      await withBook({ price }, async (f) => {
+        const { error } = await publishAfter(f, price, { buttons: onPrice(`addEventListener('click', () => { price.value = '${typed}' }, true)`) })
+        assert.equal(error?.code, 'write_blocked', error?.stack)
         assert.deepEqual(f.writes(), [])
         assert.equal(f.book.status, 'Draft')
       })
@@ -156,6 +168,34 @@ describe('what a publish request says about prices', () => {
     assert.equal(await says(prices, { price: { JP: 900 } }), 'other', 'a market that the approval does not list')
     assert.equal(await says(prices, { list_price: { US: { minimum: 2.15 } } }), 'approved', 'a limit is not a price')
   })
+  test('amounts with thousands, decimals and a currency are read', async () => {
+    const same: Array<[string, unknown[]]> = [
+      ['1299.00', ['1,299.00', '1 299,00', '1\u00a0299,00', '1.299,00', '1299', '1,299', '$1,299.00', 1299]],
+      ['9.99', ['$9.99 USD', 'USD 9.99', 'US$9.99', '9,99 \u20ac', '9.99', 9.99]],
+      ['1234567.50', ['1,234,567.50', '1.234.567,5']],
+    ]
+    for (const [price, forms] of same) {
+      for (const form of forms) {
+        for (const body of [{ price: { US: form } }, { listPrice: form }, { 'price-input-usd': form }]) {
+          assert.equal(await says({ US: price }, body), 'approved', JSON.stringify(body))
+          assert.equal(await says({ US: '8.75' }, body), 'other', JSON.stringify(body))
+        }
+      }
+    }
+    assert.equal(await says({ US: '$1,299.00' }, { price: { US: 1299 } }), 'approved', 'the approval may be written that way too')
+  })
+  test('a price that cannot be read is another price, an empty one is none', async () => {
+    const prices = { US: '9.99', UK: 'not checked' }
+    for (const bad of ['9.990', '1e3', '-9.99', '9.99.9', '1,29,9', '9.99 / 19.99', '9.99k', 'free']) {
+      for (const body of [{ price: { US: bad } }, { price: bad }, { price: { UK: bad } }, { price: { JP: bad } },
+        { 'data[digital][channels][amazon][US][price_vat_inclusive]': bad }, { list_price: { USD: { amount: bad } } }, { prices: [{ marketplace: 'US', price: bad }] }]) {
+        assert.equal(await says(prices, body), 'other', JSON.stringify(body))
+      }
+    }
+    assert.equal(await says(prices, { price: { US: '9.99', UK: '', JP: '', AU: null } }), 'approved')
+    assert.equal(await says(prices, { prices: [{ marketplace: 'US', price: '9.99', priceType: 'LIST', priceLocked: false }] }), 'approved', 'words beside a price')
+    assert.equal(await says({ US: '1e3' }, { price: { US: '9.99' } }), 'other', 'nothing agrees with an approved price that cannot be read')
+  })
 })
 
 describe('one save, then only reads', () => {
@@ -191,6 +231,32 @@ describe('one save, then only reads', () => {
       f.book.pages['/details'] = () => (++loads === 1 ? details() : shell('<p>No such title.</p><script>location.replace("/en_US/bookshelf")</script>'))
       await assert.rejects(publishBookOnPage(f.page, wanted), unknown)
       assert.deepEqual(f.writes(), ['create'])
+    })
+  })
+
+  test('wizard: a new title needs its own details form on the fresh page', async () => {
+    const wanted = { format: 'paperback' as const, create: true, dryRun: false }
+    const later: Array<[string, string]> = [
+      ['no form', shell('<p>Draft unavailable</p>')],
+      ['form of another title', detailsPage(OTHER)],
+      ['id without the form', shell(`<input name="data[print_book][title_id]" value="${TITLE}">`)],
+      ['form without the id', detailsPage('')],
+    ]
+    for (const [what, page] of later) {
+      await withBook({}, async (f) => {
+        const details = f.book.pages['/details']
+        let loads = 0
+        f.book.pages['/details'] = () => (++loads === 1 ? details() : page)
+        await assert.rejects(publishBookOnPage(f.page, wanted), unknown, what)
+        assert.deepEqual(f.writes(), ['create'], what)
+      })
+    }
+    // A new draft has the form, with nothing in it.
+    await withBook({}, async (f) => {
+      f.book.pages['/details'] = () => detailsPage().replace('value="Fixture Book"', 'value=""')
+      const result = await publishBookOnPage(f.page, wanted)
+      assert.deepEqual(result.errors, [])
+      assert.equal(result.titleId, TITLE)
     })
   })
 })

@@ -118,6 +118,14 @@ export async function readSavedDetails(page: Page, titleId: string, format: KdpB
   })
 }
 
+/** A new title is there when a fresh details page shows its form, still empty, with exactly this id in it. */
+export async function requireDetailsForm(page: Page, titleId: string, format: KdpBookFormat): Promise<void> {
+  await openSetupPage(page, format, titleId, 'details')
+  const form = await readFields(page, { id: ['[title_id]'], title: ['[title]'] })
+  if (form.title === null) throw new KdpClientError(`The details page of ${titleId} did not load its form.`)
+  if (form.id !== titleId) throw new KdpClientError(`The details form names the title ${form.id || '(none)'} instead of ${titleId}.`)
+}
+
 /** Print settings and file names of the open legacy content form. */
 export const readContentFields = (page: Page): Promise<Record<string, string | null>> => readFields(page, CONTENT)
 
