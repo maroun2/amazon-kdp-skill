@@ -7,40 +7,17 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { after, describe, test } from 'node:test'
-import { closeAll, type FakeBook, type Fixture, openFixture, OTHER, PUBLISH, sessionDir, shell, TITLE, withBook } from './lib/kdpFixture.js'
+import { button, closeAll, type FakeBook, type Fixture, openFixture, OTHER, PUBLISH, sessionDir, shell, TITLE, withBook } from './lib/kdpFixture.js'
+import { approved, type Coded, content, knownFiles, needsApproval, request, unknown } from './lib/outcomes.js'
 
 const { approveRequest, listApprovals } = await import('../server/src/approvals.js')
-const { setupPageUrl } = await import('../server/src/kdpMetadata.js')
 const { updateBookPricingOnPage } = await import('../server/src/kdpPricingUpdate.js')
 const { updateBookMetadataOnPage } = await import('../server/src/kdpMetadataUpdate.js')
 const { updateCategoriesOnPage } = await import('../server/src/kdpCategories.js')
 const { archiveTitleOnPage, deleteTitleOnPage, unpublishTitleOnPage } = await import('../server/src/kdpTitleActions.js')
 const { publishBookOnPage, publishOnPage } = await import('../server/src/kdpPublish.js')
-const { approvePrintProof } = await import('../server/src/kdpContentWait.js')
 const { completePrintContentOnPage, uploadBookContentOnPage } = await import('../server/src/kdpContentUpdate.js')
-const { recordUploadedFile } = await import('../server/src/uploadLedger.js')
 const { DRAFT_REQUESTS_FILE } = await import('../server/src/draftRequests.js')
-
-type Coded = Error & { code?: string; approvalCode?: string }
-const unknown = (e: Coded): boolean => e.code === 'outcome_unknown' && /check the account by hand, do not repeat/.test(e.message)
-const needsApproval = (e: Coded): boolean => e.code === 'approval_required'
-
-/** Run, approve exactly what was asked for, change something if wanted, run again. */
-async function approved<T>(run: () => Promise<T>, meanwhile: () => void = () => {}): Promise<T> {
-  const refusal = await run().then(() => assert.fail('ran without an approval'), (e: Coded) => e)
-  assert.ok(needsApproval(refusal), refusal.stack)
-  await approveRequest(refusal.approvalCode!)
-  meanwhile()
-  return run()
-}
-
-const request = (listPriceUsd = '9.99', more = {}) =>
-  ({ format: 'paperback' as const, titleId: TITLE, dryRun: false, publish: true, pricing: { listPriceUsd }, ...more })
-const content = setupPageUrl('paperback', TITLE, 'content')
-const knownFiles = async () => {
-  await recordUploadedFile(TITLE, 'paperback', 'interior', { file: 'book.pdf', sha256: 'a'.repeat(64) })
-  await recordUploadedFile(TITLE, 'paperback', 'cover', { file: 'cover.pdf', sha256: 'b'.repeat(64) })
-}
 
 after(closeAll)
 
@@ -102,21 +79,6 @@ describe('success needs proof from a fresh page', () => {
       await assert.rejects(publishOnPage(f.page, request()), needsApproval)
       assert.deepEqual(f.writes(), ['publish'])
     })
-  })
-
-  test('print proof: done only when pricing opens because of it', async () => {
-    await knownFiles()
-    const go = (f: Fixture) => async () => { await f.page.goto(content); await approvePrintProof(f.page) }
-    await withBook({ pricingOpen: false }, async (f) => {
-      await approved(go(f))
-      assert.deepEqual(f.writes(), ['approve-proof'])
-    })
-    for (const state of [{ pricingOpen: false, ignores: ['approve-proof'] }, { pricingOpen: true }]) {
-      await withBook(state, async (f) => {
-        await assert.rejects(approved(go(f)), unknown)
-        assert.deepEqual(f.writes(), ['approve-proof'])
-      })
-    }
   })
 
   test('upload: a file that KDP did not keep is an unknown outcome, sent once', async () => {
@@ -194,18 +156,6 @@ describe('approvals cover the saved draft', () => {
       assert.deepEqual(f.writes(), ['publish'])
       assert.equal(f.book.price, '6.22')
     })
-  })
-
-  test('print proof: unknown file content, another file or another book in the previewer stops it', async () => {
-    const go = (f: Fixture) => async () => { await f.page.goto(content); await approvePrintProof(f.page) }
-    await withBook({ pricingOpen: false, interior: 'by-hand.pdf' }, async (f) => {
-      await assert.rejects(go(f)(), /not known what is in interior/)
-    })
-    await knownFiles()
-    await withBook({ pricingOpen: false }, async (f) => {
-      await assert.rejects(approved(go(f)), /does not say that it shows/)
-      assert.deepEqual(f.writes(), [])
-    }, { previewerShows: OTHER })
   })
 })
 

@@ -69,7 +69,7 @@ async function pressAndProve(
     await page.waitForLoadState('networkidle', { timeout: 60_000 }).catch(() => {})
     await page.waitForTimeout(3000)
     await waitForFormatStatus(page, titleId, format, accept, wanted)
-  })
+  }, page)
   return { titleId, format, action, success: true, errors: [] }
 }
 

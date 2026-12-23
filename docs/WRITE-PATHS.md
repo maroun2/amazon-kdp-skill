@@ -18,7 +18,7 @@ column says what has to be seen on a freshly loaded page before the action is re
 | Unpublish | `POST /titles/unpublish`, `title:unpublish` | `unpublishTitleOnPage()` in `kdpTitleActions.ts` | title, format | Bookshelf status "Unpublished" |
 | Delete a draft | `POST /titles/delete`, `title:delete` | `deleteTitleOnPage()` in `kdpTitleActions.ts` | title, format | gone from a complete Bookshelf that still lists all other titles |
 | Archive | `POST /titles/archive`, `title:archive` | `archiveTitleOnPage()` in `kdpTitleActions.ts` | title, format | same |
-| Approve the print proof | `approve-proof`, and `publish:book` when it uploads print files | `approvePrintProof()` in `kdpContentWait.ts` | title, format, both files by name and hash; a file of unknown content stops it | pricing was locked before and is open after |
+| Approve the print proof | `approve-proof`, and `publish:book` when it uploads print files | `approvePrintProof()` in `kdpContentWait.ts` | title, format, both files by name and hash. KDP shows no hash or revision, so the approval says "not verified" and both files are uploaded again in the run that approves the proof | pricing was locked before and is open after |
 | Assign a free ISBN | `publish:book --live` with `assignFreeIsbn: true` | `assignFreeKdpIsbn()` in `kdpContentUpdate.ts` | title, format | an ISBN on the content page |
 
 The "Are you sure?" button that follows goes through `confirmIrreversible()`. It accepts only the
@@ -28,13 +28,46 @@ was open before the first click stops the action.
 A publish approval lists every value it looked for. "not checked" next to a value means that the page
 did not show it. The draft is read again directly before the click, and any difference stops it.
 
+## What the click sends
+
+An approval names an action, a title and values. [`dispatchGuard.ts`](../server/src/dispatchGuard.ts)
+compares every request of the clicked page with it before the request leaves the browser, from the last
+look at the page until the next write of this tool starts:
+
+- **It names another title, format, action or value:** the request is stopped, and so is every later one.
+  The result is `write_blocked`, or `outcome_unknown` when an earlier request had passed.
+- **It names no title, and neither does the address of its page:** it is stopped, and the result says so.
+- **It does not carry an approved price or right:** it passes only when a page loaded for that shows that the
+  saved draft has the approved value. Otherwise the request has to carry it.
+- **It is redirected in a way that would repeat it at another address (307, 308):** the redirect is not followed.
+
+Before the values are read, the active field is left and the page has to be quiet for a second
+(`settlePage()`), so a value that KDP corrects or saves by itself is part of what is approved. The
+"Are you sure?" dialog may not name another title, action or format either. `confirmIrreversible()`
+reads it before it clicks.
+
+### Assumptions about the live site
+
+None of this was tried on a live account. Where an assumption is wrong, the action stops or ends as
+`outcome_unknown`. It is not carried out differently.
+
+- A request names its title in the address, in the query or in a body field called like an id, or it is
+  sent by a page whose address names the title. The Bookshelf's address does not, so requests to unpublish,
+  delete or archive have to name it themselves.
+- A title id is 10 to 14 capital letters and digits with at least one of each. `B0` and eight more is an ASIN.
+- Bodies are JSON, form fields or multipart. A body that cannot be read counts as naming nothing.
+- The confirmation dialog may show no id. Then its request is the only check.
+- Page statistics (`fls-na`, `unagi` and `unagi-na.amazon.com`) are stopped during an approved click.
+- The previewer sends its approval without naming the files. That is why both are uploaded in the same run.
+  KDP has an asset id for print files, but it is not known whether it changes with the content, so it is not used.
+
 ## Success, failure, unknown
 
 `proveOutcome()` in `writeGate.ts` wraps everything after a click or an upload that Amazon may have
 acted on. If the proof is missing, for whatever reason, the result is `outcome_unknown`: HTTP 502,
 exit code 1, and "check the account by hand, do not repeat". Such a write is never sent again by
-itself, and a batch stops there. Draft saves of details are the one exception: they are tried again
-when a fresh page shows that KDP did not store them, and end as `outcome_unknown` if it never does.
+itself, and a batch stops there. This holds for draft saves too: one save, then up to three looks at a
+fresh page. A new title counts as created when a fresh page opens it.
 
 The command line reports success only when the answer says that the work was done
 (`failureOf()` in `scripts/lib/apiClient.mjs`). A connection lost after a write was sent is
@@ -59,8 +92,13 @@ proven by reading the stored values back.
 ## Everything else
 
 Reads and dry runs have `read` access. The gate aborts every request that is not GET, HEAD or
-OPTIONS, except Amazon sign-in (`/ap/`) and the bot check (`*.awswaf.com`), and never connects a
-WebSocket. Direct writes through Playwright's request API are refused in both modes.
+OPTIONS, except a sign-in that is sent to exactly `https://www.amazon.com/ap/signin`, and never connects
+a WebSocket. It may not be redirected to another address either. Direct writes through Playwright's
+request API are refused in both modes, without exception.
+
+Amazon's bot check (`*.awswaf.com`) is not on that list, because its exact addresses are not known. If
+Amazon asks for it during a read, the read fails. Sign in again with `login:remote`, or add the exact
+address to `READ_WRITES` in `writeGate.ts` once it is known.
 
 Error recovery (`kdpRecovery.ts`) closes dialogs, waits and reloads. It saves nothing and approves nothing.
 
@@ -86,5 +124,8 @@ With `KDP_DRAFT_REQUESTS=allowlist` only the listed requests leave the browser.
 | Each path in the first table fails without an approval, and with one for another title or value | `scripts/test-write-approvals.ts` |
 | Pricing page with only "Save and Publish": a draft save stops, nothing is sent | `scripts/test-write-gate.ts` |
 | Success only with proof; approvals of the stored draft; free ISBN; request log and allowlist | `scripts/test-outcomes.ts` |
+| An approved click sends other content, or acts on another title; a save is sent once | `scripts/test-dispatch.ts` |
+| A proof is approved only for files of the same run | `scripts/test-print-proof.ts` |
+| Lock and state directory | `scripts/test-session-safety.ts` |
 | Dry runs send no write request; draft paths fail with `read` access | `scripts/test-write-gate.ts` |
 | Server token, `Host`, `Origin`, approval store, command line and its exit codes | `scripts/test-server-authz.ts` |

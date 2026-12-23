@@ -36,6 +36,7 @@ import {
   pressIrreversible,
   proveOutcome,
   requireDraftAccess,
+  settlePage,
   WriteBlockedError,
 } from './writeGate.js'
 
@@ -144,6 +145,8 @@ const PUBLISH_LABEL = /^(?:save and publish|publish|publish your (?:paperback|ha
  * the pricing on the open page, which is what the publish button there will send.
  */
 export async function readPublishIntent(page: Page, titleId: string, format: KdpBookFormat): Promise<ApprovalIntent> {
+  // First, so that a value which this page saves or corrects by itself is in what follows.
+  await settlePage(page)
   const draft = await readSavedDraft(page, titleId, format)
   if (draft.bookshelfStatus === NOT_CHECKED) {
     throw new KdpClientError(`Not published: the Bookshelf shows no clear status for ${titleId} (${format}), so the result could not be checked.`)
@@ -154,6 +157,17 @@ export async function readPublishIntent(page: Page, titleId: string, format: Kdp
     throw new KdpClientError(`Not published: the open page is not the pricing page of ${titleId} (${format}).`)
   }
   return { action: 'publish', titleId, format, values: { ...draft, pricing: await readPricingForm(page) } }
+}
+
+/**
+ * Pricing on the open page that a fresh page does not show, so it is not saved. The
+ * publish request has to carry these values itself. For all others the saved draft is the proof.
+ */
+export async function unsavedPricing(page: Page, titleId: string, format: KdpBookFormat, intent: ApprovalIntent): Promise<string[]> {
+  return onFreshPage(page, async (fresh) => {
+    await openPricingPageWithRetry(fresh, format, titleId)
+    return changedValues(await readPricingForm(fresh), intent.values.pricing)
+  })
 }
 
 /** Names of the values that differ, e.g. "pricing.prices.USD". */
@@ -183,6 +197,7 @@ export async function publishOnPage(
   if (options.typePricing) await updateBookPricingOnPage(page, titleId, format, pricing, true, { skipOpen: true })
 
   const requirePricing = async (): Promise<void> => {
+    await settlePage(page)
     const problems = [...await pricingMismatches(page, pricing), ...await collectPageErrors(page)]
     if (problems.length > 0) throw new KdpClientError(`Not published: ${problems.join('; ')}`)
   }
@@ -198,6 +213,7 @@ export async function publishOnPage(
       const now = await readPublishIntent(page, titleId, format)
       const changed = changedValues(intent.values, now.values)
       if (changed.length > 0) throw new KdpClientError(`Not published: the draft changed since it was read (${changed.join(', ')}).`)
+      return { mustCarry: await unsavedPricing(page, titleId, format, now) }
     },
   })
 
@@ -211,7 +227,7 @@ export async function publishOnPage(
       `"In review" or "Publishing" (it was "${before}")`,
     ).catch((e: Error) => { throw new Error([e.message, ...errors].join('; ')) })
     return { status }
-  })
+  }, page)
 }
 
 /** What a live run would still have to save before it could publish. */
@@ -316,6 +332,7 @@ async function previewSteps(page: Page, request: PublishBookRequest, result: Pub
 async function liveSteps(page: Page, request: PublishBookRequest, result: PublishBookResult, step: RunStep): Promise<void> {
   const { format, details = {}, categories, content, pricing } = request
   let titleId = request.titleId ?? 'new'
+  let unproven = false
   const log = (attempts?: RecoveryAttempt[]): void => {
     if (attempts?.length) result.recoveryLog = [...result.recoveryLog ?? [], ...attempts]
   }
@@ -324,6 +341,7 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
     const created = await step('create', async () => {
       titleId = await createProvenTitle(page, format)
       await dismissKdpOverlays(page)
+      unproven = titleId === 'new'
       return { titleId, url: page.url() }
     })
     if (!created) return
@@ -332,7 +350,6 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
   if (hasMetadata(details) || categories?.length) {
     const saved = await step('save-details', async () => {
       if (titleId !== 'new') {
-  let unproven = false
         await openSetupStep(page, format, titleId, 'details')
         const nodes = categories?.length
           ? (await updateCategoriesOnPage(page, titleId, format, categories,
@@ -341,12 +358,12 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
         const complete = !categories?.length || nodes?.length === categories.length
         if (complete && (await savedDetailsMismatches(page, titleId, format, details, nodes)).length === 0) return { unchanged: true }
         await openSetupStep(page, format, titleId, 'details')
-      unproven = titleId === 'new'
       }
       const outcome = await saveDetailsOnPage(page, titleId, format, details, { categories })
       log(outcome.recoveryLog)
       if (titleId !== 'new' && outcome.titleId !== titleId) throw new WriteBlockedError(`KDP opened title ${outcome.titleId} instead of ${titleId}. Stopped.`)
       titleId = outcome.titleId
+      if (unproven) await proveCreated(page, format, titleId)
       return { titleId, filled: outcome.filled }
     })
     if (!saved) return
@@ -363,7 +380,6 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
         interiorPath: content?.interiorPath ?? '', coverPath: content?.coverPath ?? '', printSettings: content?.printSettings,
       })
       log(outcome.recoveryLog)
-      if (unproven) await proveCreated(page, format, titleId)
       if (outcome.proof.state === 'approval-required') proofPending = outcome.proof.detail
       return { changed: outcome.changed, isbn: outcome.isbn, proof: outcome.proof.state }
     })
@@ -399,6 +415,17 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
   }
 }
 
+/** A new title is there when KDP opens it on a page loaded for that, not when an address names it. */
+const proveCreated = (page: Page, format: KdpBookFormat, titleId: string): Promise<void> =>
+  proveOutcome(`Creating the ${format} title ${titleId}`, () => onFreshPage(page, (fresh) => openSetupPage(fresh, format, titleId, 'details')))
+
+/** Returns 'new' while KDP has not given the title an id; then there is nothing to prove yet. */
+async function createProvenTitle(page: Page, format: KdpBookFormat): Promise<string> {
+  const titleId = await createTitleOnPage(page, format)
+  if (titleId !== 'new') await proveCreated(page, format, titleId)
+  return titleId
+}
+
 export type CreateTitleResult = { dryRun: boolean; titleId: string | null; url: string | null }
 
 /** Start a new draft. A dry run opens nothing: the create page has no step short of creating. */
@@ -412,17 +439,6 @@ export async function createTitle(
     if (titleId === 'new') throw new OutcomeUnknownError(`Creating a ${format} title`, 'KDP has not shown an id for it')
     return { dryRun: false, titleId, url: page.url() }
   }, { access: 'draft' })
-}
-
-/** A new title is there when KDP opens it on a page loaded for that, not when an address names it. */
-const proveCreated = (page: Page, format: KdpBookFormat, titleId: string): Promise<void> =>
-  proveOutcome(`Creating the ${format} title ${titleId}`, () => onFreshPage(page, (fresh) => openSetupPage(fresh, format, titleId, 'details')))
-
-/** Returns 'new' while KDP has not given the title an id; then there is nothing to prove yet. */
-async function createProvenTitle(page: Page, format: KdpBookFormat): Promise<string> {
-  const titleId = await createTitleOnPage(page, format)
-  if (titleId !== 'new') await proveCreated(page, format, titleId)
-  return titleId
 }
 
 export async function updateCategories(
