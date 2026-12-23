@@ -13,7 +13,7 @@ await withKdpPage(
 
     console.log('Before:', await readContentFileStatus(page))
 
-    const previewId = await page.evaluate(`(() => {
+    const previewId = await page.evaluate<string | null>(`(() => {
       const ids = ['print-preview-noconfirm-announce', 'print-preview-announce']
       for (const id of ids) {
         const el = document.getElementById(id)

@@ -14,6 +14,7 @@ import {
 import { withKdpPage } from './kdpMetadata.js'
 import {
   type KdpMetadataChanges,
+  type KdpMetadataUpdateResult,
   saveDetailsOnPage,
   updateBookMetadataOnPage,
 } from './kdpMetadataUpdate.js'
@@ -173,9 +174,11 @@ export async function publishBook(
     }
 
     if (!dryRun && (hasMetadata(request.details) || request.categories?.length)) {
+      // Declared outside the branch: the post-save reconciliation below reads it.
+      let saveResult: KdpMetadataUpdateResult | undefined
       try {
         if (hasMetadata(request.details)) {
-          const saveResult = await saveDetailsOnPage(
+          saveResult = await saveDetailsOnPage(
             page,
             titleId,
             format,
@@ -228,7 +231,7 @@ export async function publishBook(
         if (resolved) titleId = resolved
         const fromUrl = titleIdFromUrl(page.url())
         if (fromUrl) titleId = fromUrl
-        if (!saveResult.saved && saveResult.filled.length > 0) {
+        if (saveResult && !saveResult.saved && saveResult.filled.length > 0) {
           const descLen = await page.evaluate(`(() => document.querySelector('input[name="data[print_book][description]"], input[name="data[hardcover_book][description]"], input[name="data[description]"]')?.value?.length || 0)()`) as number
           if (descLen > 50 || fromUrl) {
             steps[steps.length - 1] = {
@@ -237,7 +240,9 @@ export async function publishBook(
               detail: { titleId: fromUrl || titleId, descLen },
               errors: [],
             }
-            errors.splice(errors.indexOf(saveResult.errors[0] ?? ''), 1)
+            // indexOf may be -1, and splice(-1, 1) would drop an unrelated error.
+            const index = errors.indexOf(saveResult.errors[0] ?? '')
+            if (index >= 0) errors.splice(index, 1)
           }
         }
         onDetailsPage = false

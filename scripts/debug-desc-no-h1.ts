@@ -11,7 +11,7 @@ const FILL_DETAILS_FN = fs.readFileSync(
 )
 
 const spec = JSON.parse(fs.readFileSync('output/Roulette_For_Babies.finish.json', 'utf8'))
-const html = spec.details.descriptionHtml.replace(/<\/?h1>/gi, (tag) =>
+const html = spec.details.descriptionHtml.replace(/<\/?h1>/gi, (tag: string) =>
   tag.toLowerCase() === '<h1>' ? '<p><b>' : '</b></p>',
 )
 

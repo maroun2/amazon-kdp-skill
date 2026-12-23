@@ -153,7 +153,7 @@ async function main() {
           })
           browseIds.push(...catResult.browseNodeIds)
           if (catResult.errors.length > 0) {
-            console.log('Category warning:', cat.path ?? cat, catResult.errors.slice(0, 2))
+            console.log('Category warning:', 'path' in cat ? cat.path : cat, catResult.errors.slice(0, 2))
           }
         } catch (e) {
           console.log('Category skipped:', 'path' in cat ? cat.path : cat, e instanceof Error ? e.message : e)
