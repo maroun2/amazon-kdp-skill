@@ -8,6 +8,35 @@ const repoRoot = path.resolve(__dirname, '../..')
 
 export const PORT = Number(process.env.KDP_SERVER_PORT || 3001)
 
+/**
+ * Interface to listen on. Loopback by default: this server drives a live,
+ * MFA-satisfied Amazon session and can publish and delete books, so it must not
+ * be reachable from the network unless someone says so (and sets a token).
+ */
+export const BIND_HOST = process.env.KDP_BIND_HOST?.trim() || '127.0.0.1'
+
+/** Shared secret required on every request when set. Empty = no token check. */
+export const API_TOKEN = (process.env.KDP_API_TOKEN || '').trim()
+
+/**
+ * Extra Host header values accepted on a loopback bind (comma separated, with or
+ * without port), for a reverse proxy that forwards its own hostname.
+ */
+export const ALLOWED_HOSTS = (process.env.KDP_ALLOWED_HOSTS || '')
+  .split(',')
+  .map((h) => h.trim().toLowerCase())
+  .filter(Boolean)
+
+/**
+ * Browser origins allowed to call the API. Empty by default: every bundled
+ * client is server-side (Node fetch sends no Origin), so nothing legitimate
+ * needs cross-origin access.
+ */
+export const ALLOWED_ORIGINS = (process.env.KDP_CORS_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean)
+
 function envInt(name: string): number | null {
   const raw = process.env[name]
   if (raw === undefined || raw.trim() === '') return null
@@ -58,6 +87,10 @@ function resolveSessionDir(): string {
 }
 
 export const SESSION_FILE = path.join(SESSION_DIR, 'amazon-kdp.json')
+
+/** One-shot approval tickets for irreversible KDP operations. */
+export const APPROVALS_FILE =
+  process.env.KDP_APPROVALS_FILE?.trim() || path.join(SESSION_DIR, 'approvals.json')
 
 export const KDP_REPORTS_ORIGIN = 'https://kdpreports.amazon.com'
 

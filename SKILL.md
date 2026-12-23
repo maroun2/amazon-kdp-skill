@@ -122,7 +122,21 @@ Global rate limit (random 4-10s before every request)
 | Archive title | `POST /api/kdp/titles/archive` |
 | Recovery learnings | `GET /api/kdp/recovery/learnings` |
 
-Always **dry-run one book** before live writes on additional books. Never set `publish: true` without explicit user confirmation.
+Always **dry-run one book** before live writes on additional books. `dryRun` defaults to
+**true**: a live write must send `"dryRun": false` explicitly.
+
+**Publish, unpublish, delete and archive are gated in code, not by this instruction.** They
+return `403 approval_required` unless the request carries a one-shot ticket bound to that
+exact book (`approval` in the body, or `--approval TOKEN` on `title-delete`, `title-unpublish`
+and `publish:book`):
+
+```bash
+npm run approve -- delete TITLE_ID FORMAT   # prints a token; single use, expires in 10 min
+```
+
+**Ask the user before minting a ticket. Never mint one on your own initiative.** A ticket you
+minted yourself proves nothing. If the server runs with `KDP_API_TOKEN`, keep it in the
+environment; never print it or put it in a spec file.
 
 Batch REST endpoints (`/batch`) are for manual/advanced use. **Agents must not use them for multi-book work** — call the single-book endpoint repeatedly, one title at a time, waiting for each to complete.
 

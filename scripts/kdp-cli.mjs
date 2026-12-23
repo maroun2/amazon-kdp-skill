@@ -5,12 +5,13 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AUTH_HEADERS, withAuth } from './lib/apiAuth.mjs'
 
 const API_BASE = (process.env.KDP_API_URL || 'http://localhost:3001').replace(/\/$/, '')
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 async function api(pathname, options = {}) {
-  const res = await fetch(`${API_BASE}${pathname}`, options)
+  const res = await fetch(`${API_BASE}${pathname}`, withAuth(options))
   const contentType = res.headers.get('content-type') || ''
   if (contentType.includes('application/json')) {
     const data = await res.json()
@@ -89,7 +90,7 @@ async function main() {
     const endpoint = startMonth || endMonth ? '/api/kdp/reports/download' : '/api/kdp/sync'
     const res = await fetch(`${API_BASE}${endpoint}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
       body: startMonth || endMonth ? JSON.stringify({ startMonth, endMonth }) : undefined,
     })
     if (!res.ok) {
@@ -106,10 +107,10 @@ async function main() {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 60 * 60 * 1000)
     try {
-      const res = await fetch(`${API_BASE}/api/kdp/metadata/sync`, {
+      const res = await fetch(`${API_BASE}/api/kdp/metadata/sync`, withAuth({
         method: 'POST',
         signal: controller.signal,
-      })
+      }))
       const data = await res.json()
       if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { code: data.code ?? 'unknown', status: res.status })
       console.log(JSON.stringify({ syncedAt: data.syncedAt, count: data.count, stats: data.stats }, null, 2))
@@ -157,7 +158,7 @@ async function main() {
       JSON.stringify(
         await api('/api/kdp/titles/create', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
           body: JSON.stringify({ format }),
         }),
         null,
@@ -171,15 +172,16 @@ async function main() {
     const titleId = process.argv[3]
     const format = process.argv[4]
     if (!titleId || !format) {
-      console.error('Usage: title-delete TITLE_ID FORMAT')
+      console.error('Usage: title-delete TITLE_ID FORMAT --approval TOKEN')
+      console.error('Mint a token with: npm run approve -- delete TITLE_ID FORMAT')
       process.exit(1)
     }
     console.log(
       JSON.stringify(
         await api('/api/kdp/titles/delete', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ titleId, format }),
+          headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
+          body: JSON.stringify({ titleId, format, approval: argValue('--approval') }),
         }),
         null,
         2,
@@ -192,15 +194,16 @@ async function main() {
     const titleId = process.argv[3]
     const format = process.argv[4]
     if (!titleId || !format) {
-      console.error('Usage: title-unpublish TITLE_ID FORMAT')
+      console.error('Usage: title-unpublish TITLE_ID FORMAT --approval TOKEN')
+      console.error('Mint a token with: npm run approve -- unpublish TITLE_ID FORMAT')
       process.exit(1)
     }
     console.log(
       JSON.stringify(
         await api('/api/kdp/titles/unpublish', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ titleId, format }),
+          headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
+          body: JSON.stringify({ titleId, format, approval: argValue('--approval') }),
         }),
         null,
         2,
@@ -220,7 +223,7 @@ async function main() {
       JSON.stringify(
         await api('/api/kdp/publish', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
           body: JSON.stringify(spec),
         }),
         null,

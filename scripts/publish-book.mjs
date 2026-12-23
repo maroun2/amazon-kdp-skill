@@ -7,6 +7,7 @@ import fs from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AUTH_HEADERS } from './lib/apiAuth.mjs'
 
 const API_BASE = (process.env.KDP_API_URL || 'http://localhost:3001').replace(/\/$/, '')
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -24,6 +25,7 @@ function postJson(url, body) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...AUTH_HEADERS,
           'Content-Length': Buffer.byteLength(payload),
         },
         timeout: PUBLISH_TIMEOUT_MS,
@@ -55,16 +57,20 @@ function postJson(url, body) {
 async function main() {
   const args = process.argv.slice(2)
   const live = args.includes('--live')
-  const fileArg = args.find((a) => !a.startsWith('--'))
+  const approvalFlag = args.indexOf('--approval')
+  const fileArg = args.find((a, i) => !a.startsWith('--') && i !== approvalFlag + 1)
   if (!fileArg) {
-    console.error('Usage: publish-book [--live] spec.json')
+    console.error('Usage: publish-book [--live] [--approval TOKEN] spec.json')
+    console.error('Live publish:true needs a ticket: npm run approve -- publish TITLE_ID FORMAT')
     console.error('Example: npm run publish:book -- examples/publish-book.example.json')
     process.exit(1)
   }
 
   const specPath = path.resolve(fileArg)
   const raw = JSON.parse(await fs.readFile(specPath, 'utf8'))
-  const body = { ...raw, dryRun: !live }
+  const approvalIndex = args.indexOf('--approval')
+  const approval = approvalIndex >= 0 ? args[approvalIndex + 1] : raw.approval
+  const body = { ...raw, dryRun: !live, ...(approval ? { approval } : {}) }
 
   if (body.publish && !live) {
     console.error('Refusing publish:true without --live flag.')

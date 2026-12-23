@@ -126,7 +126,10 @@ Check `references/troubleshooting.md` before reporting browser automation failur
 - Session cookies live **outside the repo** by default (`~/.config/amazon-kdp-skill/`, dir 0700, file 0600). Never commit them, wherever they are — `.kdp-session/` and `*storage_state*.json` are gitignored
 - **Never commit** `.env`, downloaded `.xlsx` files, or `output/`
 - All automation is local; no data is sent to third parties
-- This fork carries a security audit of the upstream code: [AUDIT.md](AUDIT.md). Read the HIGH findings before pointing it at a live account — the control server is unauthenticated and publish/delete have no code-enforced approval gate
+- This fork carries a security audit of the upstream code: [AUDIT.md](AUDIT.md). Its three HIGH findings are fixed here, see [docs/SECURITY-HARDENING.md](docs/SECURITY-HARDENING.md):
+  - the server binds **loopback only** and refuses to start on a reachable interface without `KDP_API_TOKEN`
+  - cross-origin browser requests are refused unless allowlisted in `KDP_CORS_ORIGINS`; foreign `Host` headers are refused on loopback (DNS rebinding)
+  - `dryRun` defaults to **true**, and publish, unpublish, delete and archive need a one-shot approval ticket: `npm run approve -- delete TITLE_ID FORMAT`
 
 ## Repo layout
 

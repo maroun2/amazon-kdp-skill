@@ -22,6 +22,7 @@
  * }
  */
 import fs from 'node:fs/promises'
+import { AUTH_HEADERS } from './lib/apiAuth.mjs'
 
 const API_BASE = (process.env.KDP_API_URL || 'http://localhost:3001').replace(/\/$/, '')
 
@@ -61,7 +62,7 @@ async function main() {
 
   const res = await fetch(`${API_BASE}${endpoint}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
     body: JSON.stringify(body),
   })
 

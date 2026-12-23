@@ -25,6 +25,7 @@
     "sync:book": "node scripts/kdp-cli.mjs sync-book",
     "update:metadata": "node scripts/update-kdp-metadata.mjs",
     "publish:book": "node scripts/publish-book.mjs",
+    "approve": "tsx scripts/kdp-approve.ts",
     "uploader:to-publish": "tsx scripts/kdp-uploader-to-publish.ts",
     "title:create": "node scripts/kdp-cli.mjs title-create",
     "title:delete": "node scripts/kdp-cli.mjs title-delete",
@@ -38,7 +39,10 @@
     "test:print-upload": "tsx --test scripts/test-print-upload.ts",
     "egress:verify": "tsx scripts/egress-verify.ts",
     "test:session-safety": "tsx --test scripts/test-session-safety.ts",
-    "test:auth-recovery": "tsx --test scripts/test-auth-recovery.ts"
+    "test:auth-recovery": "tsx --test scripts/test-auth-recovery.ts",
+    "typecheck": "tsc --noEmit",
+    "test:offline": "tsx --test scripts/test-server-authz.ts scripts/test-session-safety.ts scripts/test-print-content.ts scripts/test-print-upload.ts",
+    "test:server-authz": "tsx --test scripts/test-server-authz.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
