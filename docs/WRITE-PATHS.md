@@ -28,6 +28,27 @@ was open before the first click stops the action.
 A publish approval lists every value it looked for. "not checked" next to a value means that the page
 did not show it. The draft is read again directly before the click, and any difference stops it.
 
+### Spec-driven commands
+
+These need an approval for every write, also for a draft save. `approveRun()` in `writeGate.ts`
+spends it before the first click and then lets each listed write through once. A command reaches it
+through `ctx.authorize()` and `ctx.commit()` in `scripts/lib/command.ts`. After the first write,
+`mustProve()` there turns every error and every missing proof into `outcome_unknown`.
+
+| Write path | Command with `--confirm` | Writes in one approval | Approval covers | Proof |
+| --- | --- | --- | --- | --- |
+| Save an ad campaign draft | `ads:sp-auto-draft` | Save as draft | ASIN, names, budget, bid, placements | the draft, opened by its id, shows them |
+| Launch a campaign (spends money) | `ads:sp-auto-launch` | Launch campaign | the same and the draft ID | the campaign's own pages show them |
+| Change bids | `ads:set-bids` | one Save per changed bid | campaign, ad group, old and new value of each bid | after each Save the page, opened again, shows the new bid |
+| Upload Kindle files, save content | `kindle:content` | each upload, Save as Draft | file hashes, DRM, AI answers | the content page, opened again, shows the exact file names and answers |
+| Save Kindle prices | `kindle:pricing` | Save as Draft | prices, royalty, what changes | the pricing page, opened again, shows them |
+| Publish a Kindle book | `kindle:publish` | Publish Your Kindle eBook | the draft as KDP has it stored, as for "Publish" above, with DRM, AI answers and the price of every market | Bookshelf status changes |
+| Create an A+ draft | `aplus:draft` | each image upload, Save as draft | name, image hashes, alt texts, AI flags | the project, opened again, shows all pictures |
+| Submit A+ content | `aplus:submit` | Apply content, open dialog, confirm | ASIN, the project's own id, its pictures, alt texts and a hash of its content | the project is no longer a draft |
+
+`kindle:publish` reads the draft again directly before its click, `aplus:submit` before "Apply
+content" and before the last click. `kindle:preview` saves nothing and needs only `--confirm`.
+
 ## Success, failure, unknown
 
 `proveOutcome()` in `writeGate.ts` wraps everything after a click or an upload that Amazon may have
@@ -60,7 +81,8 @@ proven by reading the stored values back.
 
 Reads and dry runs have `read` access. The gate aborts every request that is not GET, HEAD or
 OPTIONS, except Amazon sign-in (`/ap/`) and the bot check (`*.awswaf.com`), and never connects a
-WebSocket. Direct writes through Playwright's request API are refused in both modes.
+WebSocket. The spec-driven commands add two exact addresses of the Ads form (`READ_ONLY_POSTS` in
+`scripts/lib/command.ts`). Direct writes through Playwright's request API are refused in both modes.
 
 Error recovery (`kdpRecovery.ts`) closes dialogs, waits and reloads. It saves nothing and approves nothing.
 
@@ -87,4 +109,6 @@ With `KDP_DRAFT_REQUESTS=allowlist` only the listed requests leave the browser.
 | Pricing page with only "Save and Publish": a draft save stops, nothing is sent | `scripts/test-write-gate.ts` |
 | Success only with proof; approvals of the stored draft; free ISBN; request log and allowlist | `scripts/test-outcomes.ts` |
 | Dry runs send no write request; draft paths fail with `read` access | `scripts/test-write-gate.ts` |
+| Each spec-driven command: dry run, refusal without the approval, one approved write, unknown outcomes | `scripts/test-kindle-approvals.ts`, `test-ads-approvals.ts`, `test-aplus-approvals.ts` |
+| After a write a command ends with proof or as `outcome_unknown`, exit code 1, without a retry | `scripts/test-command-runner.ts` |
 | Server token, `Host`, `Origin`, approval store, command line and its exit codes | `scripts/test-server-authz.ts` |

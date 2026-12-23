@@ -8,7 +8,8 @@ place of its check is listed in [WRITE-PATHS.md](WRITE-PATHS.md).
 ## Approvals
 
 Publishing, unpublishing, deleting, archiving, approving a print proof and assigning a free ISBN
-change a live book or cannot be undone. Each needs an approval, and the check sits directly before the click
+change a live book or cannot be undone. So does everything the Ads, Kindle and A+ commands save
+([COMMANDS.md](COMMANDS.md)). Each needs an approval, and the check sits directly before the click
 (`pressIrreversible` in `server/src/writeGate.ts`). A route, a script or a later caller cannot go
 around it, because the browser page itself swallows clicks on such buttons.
 
@@ -67,9 +68,11 @@ the name, and this way the name says which version it is.
 
 ## Dry runs
 
-Everything is a dry run unless the caller says otherwise: `--live` on the command line, or exactly
+Everything is a dry run unless the caller says otherwise: `--live` on the command line (`--confirm`
+for the commands in [COMMANDS.md](COMMANDS.md)), or exactly
 `"dryRun": false` in a request. A dry run gets a browser that cannot write. Every request other
-than GET, HEAD and OPTIONS is aborted, except Amazon sign-in and its bot check. Save buttons and
+than GET, HEAD and OPTIONS is aborted, except Amazon sign-in, its bot check and two read-only
+requests of the Ads form. Save buttons and
 uploads are refused. A dry run of `create` opens no browser at all.
 
 `upload:print-content` is the one exception to the default: it uploads unless `--dry-run` is given.
@@ -130,6 +133,8 @@ There is no switch that turns off the token, the approvals or the write gate.
 
 - The write gate recognises buttons by their English labels and by KDP's element ids. Set the KDP
   site language to English.
+- The Ads and A+ pages were not reachable while this was written. A dry run may block a request
+  that only loads data; the result then lists it under `blockedRequests`.
 - In draft mode it stops clicks and key presses on such buttons, form submits through them, and
   direct calls through Playwright's request API. It does not stop code inside a page that sends a
   request without a button, by `fetch()` or `form.submit()`. Nothing in this repo does that.

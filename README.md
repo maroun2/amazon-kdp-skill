@@ -45,6 +45,7 @@ Then ask your agent things like:
 | **Pricing** | List price, territory prices, KDP Select, royalty plan |
 | **Content** | Upload interior/cover PDFs, assign free ISBN (needs approval) |
 | **Publishing** | Create draft, run full wizard, publish (dry-run by default) |
+| **Ads, Kindle, A+** | Campaign status, drafts, launch and bids; Kindle content, prices and publish; A+ drafts. See [docs/COMMANDS.md](docs/COMMANDS.md) |
 | **Account** | Catalog size, vendor code, title/ASIN listing |
 
 Changes are a **dry run** unless you ask for a live one. Anything that affects a live book also needs your approval:

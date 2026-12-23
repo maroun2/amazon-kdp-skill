@@ -56,6 +56,7 @@ This avoids HTTP timeouts, Amazon "Server Busy" rate limits, and browser/session
 | Push pricing / KDP Select | [skills/update-pricing/SKILL.md](skills/update-pricing/SKILL.md) |
 | Upload interior / cover PDFs | [skills/upload-content/SKILL.md](skills/upload-content/SKILL.md) |
 | Full publish wizard (create → publish) | [skills/publish-book/SKILL.md](skills/publish-book/SKILL.md) |
+| Ads, Kindle eBook, A+, public listing check | [docs/COMMANDS.md](docs/COMMANDS.md) |
 
 ## Quick commands (agent runs these)
 
@@ -137,6 +138,8 @@ attempt is refused with `approval_required`, a summary and a six-character code.
 **Never run `approve` without that yes.** The tool cannot tell who ran it. The approval works once
 and only for the values shown; if anything changes, ask again.
 
+- The commands in `docs/COMMANDS.md` use `--confirm` instead of `--live` and need an approval for
+  every write, also for a draft. Their dry run returns `approval.code` and `approval.summary`.
 - **`outcome_unknown` means: stop.** The change may have gone through. Tell the user to check the
   account by hand. Do not run the command again, and do not try another way.
 - A nonzero exit code means it was not done, or not proven. Never report such a run as a success.
