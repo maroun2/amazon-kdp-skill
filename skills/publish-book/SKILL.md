@@ -18,8 +18,11 @@ Orchestrates the KDP title-setup flow in **one browser session**:
 ## Safety
 
 - **Default is dry-run** — fills forms without saving.
-- Live saves require `"dryRun": false` in the JSON **and** `--live` on the CLI.
+- Live saves need `--live`. `"dryRun"` in the file is ignored by `publish:book`.
 - **Never set `"publish": true`** unless the user explicitly asks to go live.
+- `"publish": true` also needs an approval for exactly these values, and `pricing.listPriceUsd`.
+  See the write rules in the main [SKILL.md](../../SKILL.md).
+- A new title cannot be created and published in one run. Create the draft, then publish by `titleId`.
 
 ## Full paperback upload from KDPUploader.xlsx
 
@@ -60,7 +63,18 @@ npm run publish:book -- examples/publish-book.example.json
 npm run publish:book -- my-book.json --live
 ```
 
-Set in JSON: `"dryRun": false`, `"publish": false`.
+Set in JSON: `"publish": false`.
+
+## Publish
+
+```bash
+npm run publish:book -- my-book.json          # "publish": true; prints the summary and codes
+npm run approve -- CODE [CODE ...]            # only after the user agreed to that summary
+npm run publish:book -- my-book.json --live
+```
+
+`"published": true` in the result means that KDP confirmed it. Otherwise look at the book before
+trying again: the click may have gone through, and the approval is spent.
 
 ## Category formats
 
@@ -91,16 +105,17 @@ Up to 3 categories. Set `"isAdultContent": false` in `details` before categories
 | Method | Path | Body |
 |--------|------|------|
 | POST | `/api/kdp/publish` | Full wizard spec (see example JSON) |
-| POST | `/api/kdp/titles/create` | `{ "format": "paperback" }` |
-| POST | `/api/kdp/categories/update` | `{ titleId, format, categories, isAdultContent? }` |
-| POST | `/api/kdp/titles/unpublish` | `{ titleId, format }` |
-| POST | `/api/kdp/titles/delete` | `{ titleId, format }` — drafts only |
-| POST | `/api/kdp/titles/archive` | `{ titleId, format }` |
+| POST | `/api/kdp/titles/create` | `{ "format": "paperback", "dryRun": false }` |
+| POST | `/api/kdp/categories/update` | `{ titleId, format, categories, isAdultContent?, dryRun? }` |
+| POST | `/api/kdp/titles/unpublish` | `{ titleId, format }` — needs approval |
+| POST | `/api/kdp/titles/delete` | `{ titleId, format }` — drafts only, needs approval |
+| POST | `/api/kdp/titles/archive` | `{ titleId, format }` — needs approval |
 
 ## CLI helpers
 
 ```bash
 npm run publish:book -- spec.json          # dry-run
-npm run title:create -- paperback         # open create flow only
-npm run title:delete -- TITLE_ID paperback
+npm run title:create -- paperback --live   # create an empty draft
+npm run title:delete -- TITLE_ID paperback # refused until approved; also title:unpublish, title:archive
+npm run approve-proof -- TITLE_ID paperback # approve the print proof, needs approval
 ```

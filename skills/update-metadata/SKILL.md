@@ -11,9 +11,7 @@ Edits the **title-setup details** page and saves. Verifies by re-reading metadat
 ## Single book (dry run first)
 
 ```bash
-curl -X POST http://localhost:3001/api/kdp/metadata/update \
-  -H 'Content-Type: application/json' \
-  -d '{
+npm run api -- POST /api/kdp/metadata/update '{
     "titleId": "YOUR_TITLE_ID",
     "format": "paperback",
     "dryRun": true,
@@ -24,7 +22,7 @@ curl -X POST http://localhost:3001/api/kdp/metadata/update \
   }'
 ```
 
-Set `"dryRun": false` to save.
+Set `"dryRun": false` to save the draft. This never publishes.
 
 ## Batch from JSON
 
@@ -33,8 +31,8 @@ Set `"dryRun": false` to save.
 For manual CLI use only:
 
 ```bash
-npm run update:metadata -- scripts/update-kdp-metadata.example.json --dry-run
 npm run update:metadata -- scripts/update-kdp-metadata.example.json
+npm run update:metadata -- scripts/update-kdp-metadata.example.json --live
 ```
 
 JSON shape:

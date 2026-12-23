@@ -20,15 +20,6 @@ node scripts/kdp-cli.mjs download-report ./output/may-jun.xlsx --from 2026-05 --
 npm run parse:report -- output/may-jun.xlsx
 ```
 
-## API (download)
-
-```bash
-curl -X POST http://localhost:3001/api/kdp/reports/download \
-  -H 'Content-Type: application/json' \
-  -d '{"startMonth":"2026-05","endMonth":"2026-06"}' \
-  -o report.xlsx
-```
-
 ## Output fields
 
 - `totalRoyalty`, `totalUnits`, `totalKenpPages`

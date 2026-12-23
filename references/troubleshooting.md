@@ -57,7 +57,7 @@ When KDP blocks a step (modals, release-date warnings, preview required, Server 
 3. **Retries the step** (up to 4–5 attempts) after executing recoveries
 4. **Records outcomes** — successful action/error pairs get higher priority next time
 
-Inspect learnings: `GET http://localhost:3001/api/kdp/recovery/learnings`
+Inspect learnings: `npm run api -- GET /api/kdp/recovery/learnings`
 
 Publish responses include `recoveryLog` when recoveries ran.
 

@@ -72,7 +72,7 @@ Never print, echo, or paste the contents of the storage-state file.
 ## Disconnect
 
 ```bash
-curl -X DELETE http://localhost:3001/api/kdp/session
+npm run api -- DELETE /api/kdp/session
 ```
 
 Clears session cookies and local metadata cache.

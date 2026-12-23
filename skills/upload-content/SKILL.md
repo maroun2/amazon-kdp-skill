@@ -11,9 +11,7 @@ Uploads files to the **content** page for an existing title.
 ## Dry run (verify file input exists)
 
 ```bash
-curl -X POST http://localhost:3001/api/kdp/content/upload \
-  -H 'Content-Type: application/json' \
-  -d '{
+npm run api -- POST /api/kdp/content/upload '{
     "titleId": "YOUR_TITLE_ID",
     "format": "paperback",
     "fileType": "interior",
@@ -27,9 +25,7 @@ curl -X POST http://localhost:3001/api/kdp/content/upload \
 Set `"dryRun": false`. File must exist on disk.
 
 ```bash
-curl -X POST http://localhost:3001/api/kdp/content/upload \
-  -H 'Content-Type: application/json' \
-  -d '{
+npm run api -- POST /api/kdp/content/upload '{
     "titleId": "YOUR_TITLE_ID",
     "format": "paperback",
     "fileType": "cover",
@@ -56,7 +52,7 @@ Upload processing can take 1–2 minutes. The flow waits for upload confirmation
 
 ## Current print content page
 
-For modern React print setup, use `npm run upload:print-content -- /absolute/spec.json --dry-run`, then same command without `--dry-run`. The CLI uses current upload buttons, requires expected print settings, uploads one PDF and saves draft. It never approves preview or publishes. On headless Linux it starts a private Xvfb display for headful Chromium; install Xvfb if missing. Saved Amazon session still comes from login:remote.
+For modern React print setup, use `npm run upload:print-content -- /absolute/spec.json --dry-run`, then same command without `--dry-run`. The CLI uses current upload buttons, requires expected print settings, uploads one PDF and saves draft. It never approves the proof or publishes (`npm run approve-proof` does the former, with an approval). On headless Linux it starts a private Xvfb display for headful Chromium; install Xvfb if missing. Saved Amazon session still comes from login:remote.
 
 ```json
 {

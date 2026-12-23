@@ -11,9 +11,7 @@ Edits the **pricing** page and saves. Always dry-run first.
 ## Single book (dry run)
 
 ```bash
-curl -X POST http://localhost:3001/api/kdp/pricing/update \
-  -H 'Content-Type: application/json' \
-  -d '{
+npm run api -- POST /api/kdp/pricing/update '{
     "titleId": "YOUR_TITLE_ID",
     "format": "paperback",
     "dryRun": true,
@@ -27,7 +25,11 @@ curl -X POST http://localhost:3001/api/kdp/pricing/update \
   }'
 ```
 
-Set `"dryRun": false` to save.
+Set `"dryRun": false` to save the draft.
+
+If the page offers only "Save and Publish", as KDP does for live books, the update stops with
+`draft_save_unavailable` and saves nothing. The new price then has to be published: use
+`publish:book` with `titleId`, `"publish": true` and the pricing, which needs an approval.
 
 ## Supported fields
 
