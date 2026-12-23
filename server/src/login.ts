@@ -1,6 +1,6 @@
 import { hasDisplay, launchKdpBrowser, NoDisplayError } from './browserLaunch.js'
 import { saveSession, withSessionOperation, sessionExists, sessionFilePath } from './session.js'
-import { KdpAuthError, KdpChallengeError, KdpProbeError, KdpUnverifiedError } from './kdpClient.js'
+import { KdpAuthError, KdpChallengeError, KdpProbeError } from './kdpClient.js'
 import { authenticatedDashboard, verifyServicePage, type AmazonService } from './serviceSession.js'
 import type { Browser, Page } from 'playwright'
 import { pageAuthState } from './authState.js'
@@ -23,14 +23,14 @@ export async function interactiveLogin(service: AmazonService = 'reports', hooks
       const page = await context.newPage()
       try { await verifyServicePage(page, service) }
       catch (error) {
-        if (!(error instanceof KdpAuthError || error instanceof KdpChallengeError || error instanceof KdpUnverifiedError)) throw error
+        if (!(error instanceof KdpAuthError || error instanceof KdpChallengeError)) throw error
         await hooks.inputNeeded?.(page)
       }
       const deadline = Date.now() + 10 * 60 * 1000
       while (Date.now() < deadline) {
         // The person may be mid-way through signing in: a failed check only means "look again".
         const signedIn = await pageAuthState(page) === 'clear' &&
-          await authenticatedDashboard(page, service).catch(error => { if (error instanceof KdpProbeError) return false; throw error })
+          await authenticatedDashboard(page, service).catch(error => { if (error instanceof KdpProbeError || error instanceof KdpAuthError) return false; throw error })
         if (signedIn) {
           await saveSession(context)
           return
