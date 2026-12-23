@@ -57,12 +57,14 @@ const adsSetup = (name: string, { draftUrl = `/cb/sp/drafts/${DRAFT_ID}`, launch
 
 const spec = (to: string) => ({ entityId: ENTITY, campaignId: CAMPAIGN, adGroupId: GROUP, defaultBid: to, targetingGroups: { closeMatch: to } })
 
-function bidsSetup(start = '0.55', keeps = true): Setup {
+const OTHER_GROUP = 'A0EXAMPLE000000000009'
+/** `extra`: more fields of the targeting page. `onEdit`: what the page does when a bid cell is opened. */
+function bidsSetup(start = '0.55', keeps = true, { extra = '', onEdit = '' } = {}): Setup {
   const bids = { cell: start, normal: start }
   const settings = () => shell(`<div>Status:Delivering</div><div>Default bid</div><input name="normal" value="${bids.normal}"><button onclick="send('save-default')">Save</button>`)
   const targeting = () => shell(`<div style="height:30px"><span>Close match</span> <span>Delivering</span>
-    <button onclick="document.getElementById('edit').hidden=false">$${bids.cell}</button> <span>$9.99</span></div>
-    <div id="edit" hidden><input id="cell-bid:input" name="cell">
+    <button onclick="document.getElementById('edit').hidden=false;${onEdit}">$${bids.cell}</button> <span>$9.99</span></div>
+    ${extra}<div id="edit" hidden><input id="cell-bid:input" name="cell">
       <button onclick="const v=document.getElementById('cell-bid:input').value;send('save-cell').then(()=>{document.querySelector('button').textContent='$'+v})">Save</button></div>`)
   return {
     pages: {
@@ -104,6 +106,63 @@ describe('Ads commands', { concurrency: 3 }, () => {
   })
   test('ads:set-bids: a bid that only the open page shows proves nothing, and the next one is not tried', async () => {
     assertUnknown(await approvedRun(adsBids, spec('0.77'), bidsSetup('0.55', false)), ['save-cell'])
+  })
+  describe('ads:set-bids: only the approved ad group is changed', { concurrency: 3 }, () => {
+    const groupPage = (group: string, tab: string, entity = ENTITY) => `/cm/sp/campaigns/${CAMPAIGN}/ad-groups/${group}/${tab}?entityId=${entity}`
+    const goTo = (url: string) => shell(`<script>location.replace('${url}')</script>`)
+    /** Another ad group that looks the same and takes every write. */
+    const withOther = (setup: Setup): Setup => {
+      const other = bidsSetup()
+      for (const tab of ['settings', 'targeting', 'ads']) setup.pages[`/${OTHER_GROUP}/${tab}`] = other.pages[`/${GROUP}/${tab}`]
+      const { onSend } = setup
+      setup.onSend = (name, body) => { onSend!(name, body); other.onSend!(name, body) }
+      return setup
+    }
+    const cells = (to: string) => ({ entityId: ENTITY, campaignId: CAMPAIGN, adGroupId: GROUP, targetingGroups: { closeMatch: to } })
+
+    test('a link that leads to another ad group is noticed before anything is read or approved', async () => {
+      const setup = withOther(bidsSetup())
+      for (const tab of ['settings', 'targeting']) setup.pages[`/${GROUP}/${tab}`] = goTo(groupPage(OTHER_GROUP, tab))
+      const { error, writes } = await run(adsBids, cells('0.62'), false, setup)
+      assert.equal(error?.code, 'wrong_page', String(error?.stack))
+      assert.match(error.message, new RegExp(OTHER_GROUP))
+      assert.deepEqual(writes, [])
+    })
+    test('another ad group, account or origin after the approval: nothing is edited', async () => {
+      const elsewhere = [groupPage(OTHER_GROUP, 'targeting'), groupPage(GROUP, 'targeting', 'ENTITYEXAMPLE2'), `https://ads.example${groupPage(GROUP, 'targeting')}`]
+      await Promise.all(elsewhere.map(async (url, i) => {
+        const moved = withOther(bidsSetup())
+        const targeting = moved.pages[`/${GROUP}/targeting`] as () => string
+        moved.pages[`/${GROUP}/targeting`] = () => targeting() + `<script>if (location.href !== new URL('${url}', location.href).href) location.replace('${url}')</script>`
+        const live = await approvedRun(adsBids, cells(`0.8${i}`), bidsSetup(), moved)
+        assert.equal(live.error?.code, 'wrong_page', String(live.error?.stack ?? JSON.stringify(live.result)))
+        assert.deepEqual(live.writes, [])
+      }))
+    })
+    test('a page that turns to another ad group while the bid is typed is not saved', async () => {
+      const live = await approvedRun(adsBids, cells('0.63'), withOther(bidsSetup('0.55', true, { onEdit: `history.replaceState(null,'','${groupPage(OTHER_GROUP, 'targeting')}')` })))
+      assert.equal(live.error?.code, 'wrong_page', String(live.error?.stack ?? JSON.stringify(live.result)))
+      assert.deepEqual(live.writes, [])
+    })
+    test('a Save whose request names another ad group, campaign, account or bid never leaves the browser', async () => {
+      const wrong = [['adGroupId', OTHER_GROUP], ['campaignId', 'A0EXAMPLE000000000008'], ['entityId', 'ENTITYEXAMPLE2'], ['bid', '6.40']]
+      await Promise.all(wrong.map(async ([name, value], i) => {
+        const live = await approvedRun(adsBids, cells(`0.7${i}`), bidsSetup('0.55', true, { extra: `<input type="hidden" name="${name}" value="${value}">` }))
+        assert.deepEqual(live.writes, [], name)
+        assert.match(live.error?.message ?? '', new RegExp(value.replace('.', '\\.')))
+      }))
+    })
+    test('another ad group that shows the new bid proves nothing', async () => {
+      const setup = withOther(bidsSetup())
+      const targeting = setup.pages[`/${GROUP}/targeting`] as () => string
+      let saved = false
+      const { onSend } = setup
+      setup.onSend = (name, body) => { saved ||= name === 'save-cell'; onSend!(name, body) }
+      setup.pages[`/${GROUP}/targeting`] = () => (saved ? goTo(groupPage(OTHER_GROUP, 'targeting')) : targeting())
+      const live = await approvedRun(adsBids, cells('0.64'), setup)
+      assertUnknown(live, ['save-cell'])
+      assert.match(live.error.message, new RegExp(OTHER_GROUP))
+    })
   })
   test('ads:status: only listed requests pass, the rest is blocked and reported', async () => {
     const setup = bidsSetup()

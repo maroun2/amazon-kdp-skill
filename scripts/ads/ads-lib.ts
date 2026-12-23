@@ -34,6 +34,24 @@ export const q = (entityId: string) => `?entityId=${encodeURIComponent(entityId)
 export const campaignUrl = (e: string, c: string, tab = '') => `${ADS}/cm/sp/campaigns/${c}${tab ? '/' + tab : ''}${q(e)}`
 export const adGroupUrl = (e: string, c: string, g: string, tab = '') => `${ADS}/cm/sp/campaigns/${c}/ad-groups/${g}${tab ? '/' + tab : ''}${q(e)}`
 
+type Place = { origin: string; campaign: string | null; adGroup: string | null; entity: string | null }
+export function placeOf(address: string): Place {
+  const url = new URL(address)
+  const after = (name: string) => url.pathname.split('/').find((_, i, parts) => parts[i - 1] === name) || null
+  return { origin: url.origin, campaign: after('campaigns'), adGroup: after('ad-groups'), entity: url.searchParams.get('entityId') }
+}
+
+/**
+ * Throws unless the open page is the one that was asked for. Amazon may lead a link on to another
+ * campaign, ad group or account, and that page looks the same. `strict`: before and after a write
+ * the address has to name all of them; for a read, a missing account id is not a contradiction.
+ */
+export function requirePlace(page: Page, asked: string, strict = false): void {
+  const [want, is] = [placeOf(asked), placeOf(page.url())]
+  const wrong = (Object.keys(want) as Array<keyof Place>).filter(k => want[k] !== is[k] && (strict || k !== 'entity' || is[k] !== null))
+  if (wrong.length) throw new CmdError('wrong_page', `Amazon opened another page: ${wrong.map(k => `${k} ${is[k] ?? '(none)'} instead of ${want[k] ?? '(none)'}`).join(', ')}.`)
+}
+
 /** entityId from the spec, else the only advertiser entity the signed-in account has. */
 export async function resolveEntity(page: Page, entityId: string): Promise<string> {
   if (entityId) return entityId
@@ -255,7 +273,7 @@ export async function readDefaultBid(page: Page): Promise<string | null> {
 export async function readPlacements(page: Page, e: string, c: string) {
   for (let attempt = 0; ; attempt++) {
     await open(page, campaignUrl(e, c))
-    try { await waitText(page, /Bid adjustments/, 45_000, 'campaign page'); break } catch (err) { if (attempt >= 2) throw err }
+    try { await waitText(page, /Bid adjustments/, 45_000, 'campaign page'); requirePlace(page, campaignUrl(e, c)); break } catch (err) { if (attempt >= 2 || (err as CmdError).code === 'wrong_page') throw err }
   }
   const tab = page.locator(`xpath=//*[(self::a or self::button or @role="tab") and normalize-space(.)=${xpathString('Bid adjustments')}]`)
   if (!(await tab.count())) return { source: 'not_found' as const, values: {} }

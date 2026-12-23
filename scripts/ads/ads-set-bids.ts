@@ -2,13 +2,15 @@
  * ads:set-bids — change an ad group's default bid and its automatic targeting-group bids to the
  * spec values. Rows are matched by group name; suggested bids are never applied. Each cell is
  * saved once and read back from the page opened again before the next; any mismatch stops the run
- * (no retries, no Enter fallback). Budget, strategy and placements are only read, before and after.
+ * (no retries, no Enter fallback). The address of the page has to name the approved campaign, ad
+ * group and account before each edit, at each Save and when the result is read. Budget, strategy and placements are only read, before and after.
  * Dry run (default): read current values and print the planned diff; opens no editor.
  *   npm run ads:set-bids -- spec.json [--confirm] [--out DIR]
  */
+import type { Locator } from 'playwright'
 import { type CommandDef, CmdError, runCommand, startedAs, uniqueVisible } from '../lib/command.js'
 import { inputAfter } from '../lib/page.js'
-import { adGroupIdsOn, adGroupUrl, campaignUrl, readDefaultBid, readTargetingRows, resolveEntity, toMoney, validateBids, type BidsSpec, type GroupName } from './ads-lib.js'
+import { adGroupIdsOn, adGroupUrl, campaignUrl, readDefaultBid, readTargetingRows, requirePlace, resolveEntity, toMoney, validateBids, type BidsSpec, type GroupName } from './ads-lib.js'
 import { openTab, readCampaignStatus } from './ads-read.js'
 
 export const command: CommandDef<BidsSpec> = {
@@ -30,12 +32,22 @@ export const command: CommandDef<BidsSpec> = {
     const readTargeting = async () => {
       await openTab(page, adGroupUrl(e, spec.campaignId, g, 'targeting'), /Close match|Loose match|Substitutes|Complements/, 'targeting tab')
       await page.waitForTimeout(3000)
-      return readTargetingRows(page)
+      const rows = await readTargetingRows(page)
+      requirePlace(page, adGroupUrl(e, spec.campaignId, g, 'targeting'), true)
+      return rows
     }
     const readSettings = async () => {
       await openTab(page, adGroupUrl(e, spec.campaignId, g, 'settings'), /Default bid/, 'ad group settings')
       await page.waitForTimeout(2500)
-      return readDefaultBid(page)
+      const bid = await readDefaultBid(page)
+      requirePlace(page, adGroupUrl(e, spec.campaignId, g, 'settings'), true)
+      return bid
+    }
+    // The last look before Save: still this ad group, and the field holds the approved bid.
+    const ready = (input: Locator, to: string) => async () => {
+      requirePlace(page, adGroupUrl(e, spec.campaignId, g), true)
+      const now = await input.inputValue().catch(() => '')
+      if (toMoney(now) !== to) throw new CmdError('form_changed', `The bid field shows ${now || 'nothing'} instead of ${to}.`)
     }
     const beforeRows = await readTargeting()
     const beforeDefault = await readSettings()
@@ -73,7 +85,7 @@ export const command: CommandDef<BidsSpec> = {
       await cell.click(); await page.waitForTimeout(1200)
       const input = await uniqueVisible(page.locator('input[id$=":input"][id*="cell-bid"], input[aria-label*="bid" i]:focus')).catch(err => { throw new CmdError('control_not_unique', `${name}: bid input: ${err.message}`) })
       await input.fill(to)
-      await commit(write(name), page.getByRole('button', { name: 'Save', exact: true }), /^save$/i)
+      await commit(write(name), page.getByRole('button', { name: 'Save', exact: true }), /^save$/i, { precheck: ready(input, to) })
       await page.waitForTimeout(3500)
       const now = (await readTargeting()).find(r => r.group === name)?.bid ?? null
       changed.push({ target: name, to, readBack: now })
@@ -85,7 +97,7 @@ export const command: CommandDef<BidsSpec> = {
       const input = inputAfter(page, 'Default bid')
       if (toMoney(await input.inputValue().catch(() => '')) !== before.defaultBid) throw new CmdError('form_changed', 'Default bid input not found or changed since it was read.')
       await input.fill(spec.defaultBid); await page.waitForTimeout(1000)
-      await commit(write('Ad group default bid'), page.getByRole('button', { name: 'Save', exact: true }), /^save$/i)
+      await commit(write('Ad group default bid'), page.getByRole('button', { name: 'Save', exact: true }), /^save$/i, { precheck: ready(input, spec.defaultBid) })
       await page.waitForTimeout(4000)
       const now = await readSettings()
       changed.push({ target: 'Ad group default bid', to: spec.defaultBid, readBack: now })

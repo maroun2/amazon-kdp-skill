@@ -4,7 +4,7 @@ import type { Ctx } from '../lib/command.js'
 import { bodyText, open, waitText } from '../lib/page.js'
 import {
   adGroupIdsOn, adGroupUrl, campaignUrl, parseCampaignHeader, readDefaultBid,
-  readPlacements, readTargetingRows, STATES, type PlacementRow, type SpAutoSpec,
+  readPlacements, readTargetingRows, requirePlace, STATES, type PlacementRow, type SpAutoSpec,
 } from './ads-lib.js'
 
 /** Header plus metric tiles: the Overview tab shows "Total cost" and "Purchases" tiles, the older page a metrics row and an ad-group table ("Total: N"). */
@@ -53,7 +53,9 @@ export async function openTab(page: Page, url: string, ready: RegExp, what: stri
   for (let attempt = 0; ; attempt++) {
     try {
       await open(page, url)
-      return await waitText(page, ready, 45_000, what)
+      const text = await waitText(page, ready, 45_000, what)
+      requirePlace(page, url)
+      return text
     } catch (e) {
       // Only load failures retry; sign-in prompts and other errors propagate at once.
       const retryable = (e as { code?: string }).code === 'page_not_ready' || /net::ERR_/.test(String((e as Error).message))
@@ -65,6 +67,7 @@ export async function openTab(page: Page, url: string, ready: RegExp, what: stri
 export async function readAdGroup(page: Page, dump: Ctx<unknown>['dump'], e: string, c: string, g: string) {
   await open(page, adGroupUrl(e, c, g, 'settings'))
   await waitText(page, /Default bid/, 60_000, 'ad group settings')
+  requirePlace(page, adGroupUrl(e, c, g, 'settings'))
   await page.waitForTimeout(2500)
   const defaultBid = await readDefaultBid(page)
   const settingsText = await bodyText(page)
