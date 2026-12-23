@@ -3,7 +3,12 @@ import { test } from 'node:test'
 import { parsePrintSetupContent, parsePrintSetupResponse, type ParsedPrintContent } from '../server/src/kdpPrintContent.js'
 import { normalizeBookMetadata } from '../server/src/metadataStore.js'
 import fs from 'node:fs'
-import { launchKdpBrowser } from '../server/src/browserLaunch.js'
+import { chromium } from 'playwright'
+import { resolveChromiumExecutablePath } from '../server/src/browserLaunch.js'
+
+// DOM-only fixture test: launch Chromium directly. launchKdpBrowser would demand an SSH egress tunnel.
+const launchFixtureBrowser = () =>
+  chromium.launch({ headless: true, executablePath: resolveChromiumExecutablePath() ?? undefined, args: ['--no-sandbox'] })
 
 const failed = () => ({
   isbn: { type: 'FREE', freeIsbn: '9790000000000', freeImprint: 'Independently published' },
@@ -81,7 +86,7 @@ test('old metadata caches gain safe defaults without inventing failure causes', 
 })
 
 test('legacy server-rendered form still reads settings and processing status', async () => {
-  const browser = await launchKdpBrowser({ headless: true })
+  const browser = await launchFixtureBrowser()
   try {
     const page = await browser.newPage()
     await page.setContent(`<input name="data[print_book][trim_size][width]" value="8">

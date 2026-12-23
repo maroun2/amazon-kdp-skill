@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {launchKdpBrowser} from '../server/src/browserLaunch.js'
+import {chromium} from 'playwright'
+import {resolveChromiumExecutablePath} from '../server/src/browserLaunch.js'
+
+// DOM-only fixture test: launch Chromium directly. launchKdpBrowser would demand an SSH egress tunnel.
+const launchFixtureBrowser=()=>chromium.launch({headless:true,executablePath:resolveChromiumExecutablePath()??undefined,args:['--no-sandbox']})
 import {printUploadInput} from './upload-print-content.js'
 
 test('modern hidden PDF inputs are isolated by actual upload buttons, not order or legacy IDs',async()=>{
-  const browser=await launchKdpBrowser({headless:true})
+  const browser=await launchFixtureBrowser()
   try {
     const page=await browser.newPage()
     await page.setContent(`<div><input type="file" accept=".pdf" data-test="cover" style="display:none"><div><button aria-label="Upload your cover file">Upload your cover file</button></div></div>
