@@ -93,6 +93,10 @@ For the spec-driven commands:
 - An A+ project page lists its applied products by ASIN below "Applied ASINs", next to their number. If it
   shows only the number, or the number and the list differ, `aplus:submit` stops before its last click
   (`applied_products`). Print books count too: their ASIN is the ISBN-10.
+  This also needs "Apply content" to be saved before the submit, so that the project, opened again, shows
+  the product. Neither was seen on a live project. `aplus:preview` so far reads only a number there. If that is
+  all the page has, every live submit ends as `outcome_unknown` with the product applied and nothing
+  submitted. Look at a live project page before you rely on this command.
 - An A+ request names its project, or its page does. Creating a draft has no id yet, so only a
   contradiction stops it. The same goes for a new ad campaign, which is compared by ASIN, account, bid and budget.
 
