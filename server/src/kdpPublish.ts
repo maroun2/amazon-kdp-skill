@@ -322,7 +322,7 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
 
   if (request.create) {
     const created = await step('create', async () => {
-      titleId = await createTitleOnPage(page, format)
+      titleId = await createProvenTitle(page, format)
       await dismissKdpOverlays(page)
       return { titleId, url: page.url() }
     })
@@ -332,6 +332,7 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
   if (hasMetadata(details) || categories?.length) {
     const saved = await step('save-details', async () => {
       if (titleId !== 'new') {
+  let unproven = false
         await openSetupStep(page, format, titleId, 'details')
         const nodes = categories?.length
           ? (await updateCategoriesOnPage(page, titleId, format, categories,
@@ -340,6 +341,7 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
         const complete = !categories?.length || nodes?.length === categories.length
         if (complete && (await savedDetailsMismatches(page, titleId, format, details, nodes)).length === 0) return { unchanged: true }
         await openSetupStep(page, format, titleId, 'details')
+      unproven = titleId === 'new'
       }
       const outcome = await saveDetailsOnPage(page, titleId, format, details, { categories })
       log(outcome.recoveryLog)
@@ -361,6 +363,7 @@ async function liveSteps(page: Page, request: PublishBookRequest, result: Publis
         interiorPath: content?.interiorPath ?? '', coverPath: content?.coverPath ?? '', printSettings: content?.printSettings,
       })
       log(outcome.recoveryLog)
+      if (unproven) await proveCreated(page, format, titleId)
       if (outcome.proof.state === 'approval-required') proofPending = outcome.proof.detail
       return { changed: outcome.changed, isbn: outcome.isbn, proof: outcome.proof.state }
     })
@@ -405,11 +408,21 @@ export async function createTitle(
 ): Promise<CreateTitleResult> {
   if (options.dryRun ?? true) return { dryRun: true, titleId: null, url: null }
   return withKdpPage(async (page) => {
-    const titleId = await createTitleOnPage(page, format)
+    const titleId = await createProvenTitle(page, format)
     if (titleId === 'new') throw new OutcomeUnknownError(`Creating a ${format} title`, 'KDP has not shown an id for it')
-    await proveOutcome(`Creating a ${format} title`, () => onFreshPage(page, (fresh) => openSetupPage(fresh, format, titleId, 'details')))
     return { dryRun: false, titleId, url: page.url() }
   }, { access: 'draft' })
+}
+
+/** A new title is there when KDP opens it on a page loaded for that, not when an address names it. */
+const proveCreated = (page: Page, format: KdpBookFormat, titleId: string): Promise<void> =>
+  proveOutcome(`Creating the ${format} title ${titleId}`, () => onFreshPage(page, (fresh) => openSetupPage(fresh, format, titleId, 'details')))
+
+/** Returns 'new' while KDP has not given the title an id; then there is nothing to prove yet. */
+async function createProvenTitle(page: Page, format: KdpBookFormat): Promise<string> {
+  const titleId = await createTitleOnPage(page, format)
+  if (titleId !== 'new') await proveCreated(page, format, titleId)
+  return titleId
 }
 
 export async function updateCategories(

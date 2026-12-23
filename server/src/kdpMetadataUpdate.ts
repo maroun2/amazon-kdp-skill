@@ -18,7 +18,7 @@ import {
   patchBookInCache,
   readMetadataCache,
 } from './metadataStore.js'
-import { isGateError, OutcomeUnknownError, proveOutcome } from './writeGate.js'
+import { OutcomeUnknownError, proveOutcome } from './writeGate.js'
 
 const FILL_DETAILS_FN = fs.readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), '../browser/fillBookDetails.js'),
@@ -340,7 +340,12 @@ async function finalizeMetadataSave(
     const pageErrors = await filterActionablePageErrors(page, await collectPageErrors(page))
     // A new title gets its id with the first save.
     const savedId = titleId === 'new' ? await resolveTitleIdAfterSave(page, format) : titleId
-    const differences = await savedDetailsMismatches(page, savedId, format, changes, categoryNodes)
+    // Sent once. KDP may need a moment to show it, so look again, but never save again.
+    let differences = await savedDetailsMismatches(page, savedId, format, changes, categoryNodes)
+    for (let look = 2; differences.length > 0 && look <= 3; look++) {
+      await page.waitForTimeout(10_000)
+      differences = await savedDetailsMismatches(page, savedId, format, changes, categoryNodes)
+    }
     // The cache is a convenience: a content page that cannot be read yet does not undo the save.
     const book = await onFreshPage(page, (parse) => fetchBookMetadata(page, parse, { titleId: savedId, format })).catch(() => null)
     if (book) await patchBookInCache(book)
@@ -357,7 +362,7 @@ async function finalizeMetadataSave(
   })
 }
 
-/** A save that is not proven after the last try is an unknown outcome, not a failure. */
+/** A save that is not proven after the last look is an unknown outcome, not a failure. */
 function requireSaved(result: KdpMetadataUpdateResult): KdpMetadataUpdateResult {
   if (result.saved) return result
   throw new OutcomeUnknownError(`Saving the details of ${result.titleId} (${result.format})`, result.errors.join('; '))
@@ -547,7 +552,7 @@ export async function updateBookMetadataOnPage(
   return requireSaved(await finalizeMetadataSave(page, titleId, format, changes, { filled, skipped }))
 }
 
-/** Save details and categories together. Tries again only while a fresh page shows that KDP did not take them. */
+/** Save details and categories together, once. Only filling in the form may be tried again; after the save, KDP is only read. */
 export async function saveDetailsOnPage(
   page: Page,
   titleId: string,
@@ -555,8 +560,7 @@ export async function saveDetailsOnPage(
   changes: KdpMetadataChanges,
   options: { categories?: KdpCategorySpec[] } = {},
 ): Promise<KdpMetadataUpdateResult> {
-  let saveSent = false
-  const { result, recoveryLog } = await runWithRecovery(
+  const { result: fillResult, recoveryLog } = await runWithRecovery(
     page,
     { step: 'details', language: changes.language },
     async () => {
@@ -568,36 +572,31 @@ export async function saveDetailsOnPage(
         await openDetailsPageWithRetry(page, format, titleId)
       }
       await ensureReleaseDateScheduled(page)
-      const fillResult = await fillAllDetails(page, format, changes, false)
-      let categoryNodes: string[] | undefined
-      if (options.categories?.length) {
-        const { updateCategoriesOnPage } = await import('./kdpCategories.js')
-        const chosen = await updateCategoriesOnPage(page, titleId, format, options.categories, {
-          isAdultContent: changes.isAdultContent,
-          language: changes.language,
-          persist: false,
-        })
-        categoryNodes = chosen.browseNodeIds
-      }
-      saveSent = true
-      await saveDraft(page, titleId, format)
-      await page.waitForTimeout(5000)
-      return finalizeMetadataSave(page, titleId, format, changes, fillResult, categoryNodes)
+      return fillAllDetails(page, format, changes, false)
     },
     {
-      // Saving a title that has no id yet a second time could create a second one.
+      // The form of a title without an id cannot be opened again.
       maxAttempts: titleId === 'new' ? 1 : 5,
-      verify: async (r) => r.saved,
       collectErrors: async (p, err) => {
         const extra = err instanceof Error ? [err.message] : err ? [String(err)] : []
         return gatherBlockers(p, extra)
       },
     },
-  ).catch((e) => {
-    if (!saveSent || isGateError(e)) throw e
-    throw new OutcomeUnknownError(`Saving the details of ${titleId} (${format})`, e instanceof Error ? e.message : String(e))
-  })
-
+  )
+  let categoryNodes: string[] | undefined
+  if (options.categories?.length) {
+    // Not part of the retries: its picker has a save button of its own.
+    const { updateCategoriesOnPage } = await import('./kdpCategories.js')
+    const chosen = await updateCategoriesOnPage(page, titleId, format, options.categories, {
+      isAdultContent: changes.isAdultContent,
+      language: changes.language,
+      persist: false,
+    })
+    categoryNodes = chosen.browseNodeIds
+  }
+  await saveDraft(page, titleId, format)
+  await page.waitForTimeout(5000)
+  const result = await finalizeMetadataSave(page, titleId, format, changes, fillResult, categoryNodes)
   return { ...requireSaved(result), recoveryLog: recoveryLog.length > 0 ? recoveryLog : undefined }
 }
 
