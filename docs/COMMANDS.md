@@ -39,6 +39,7 @@ Exit codes: 0 ok, 1 failed (see `code`), 2 invalid spec.
 | `kindle:pricing` | write | `titleId`, `pricing` |
 | `kindle:preview` | read | `titleId`, `preview` {device, from, maxPages, scale, locations} |
 | `kindle:publish` | write | `titleId`, `drm`, `pricing` (re-checked against the page), `republish`? (needed when the title is already live) |
+| `print:price` | write | `titleId`, `title`, `asin`, `from`, `to` (Amazon.com list price of a live paperback) |
 | `aplus:draft` | write | `name`, `modules` [{type, image, alt, aiPeople}] |
 | `aplus:preview` | read | `name` |
 | `aplus:submit` | write | `name`, `asin`, `modules`? (count check) |
@@ -68,6 +69,13 @@ Exit codes: 0 ok, 1 failed (see `code`), 2 invalid spec.
   carries the warning.
 - **Kindle layout** is judged only in KDP's online previewer (`kindle:preview`, Phone view);
   the previewer's "encountered a problem" overlay is handled by reload + resume.
+- **Paperback price**: a new Amazon.com price recalculates every marketplace based on it.
+  `print:price` types each one back to its old price; it is then a fixed price and no longer
+  follows Amazon.com. Only a plain "Live" title is accepted, because publishing would also send
+  any unpublished draft changes. The pricing page is closed while KDP publishes, so read all
+  prices again afterwards. `outcome_unknown` means the button was pressed: look, never repeat.
+- **Campaign Overview tab**: it has no ad-group table; `ads:status` waits for the metric tiles
+  and reads impressions and clicks from the Bid adjustments table.
 - **A+ alt text** is capped at 100 characters by the editor; longer text is refused before any
   upload. Every image upload stays in Creative Assets, so the A+ dry run uploads nothing.
 - **Public pages**: amazon.com blocks curl, so `listing:check` uses a throwaway logged-out

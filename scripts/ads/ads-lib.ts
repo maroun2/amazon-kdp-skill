@@ -173,7 +173,7 @@ export function parseCampaignHeader(text: string) {
   const type = field('Type')
   const budget = field('Budget') ?? text.match(/\$\s?([\d,]+\.\d\d)\s*[-–]?\s*Daily/i)?.[0] ?? null
   const schedule = (field('Schedule') ?? '').match(/^([A-Z][a-z]{2} \d{1,2}, \d{4})\s*[-–]\s*(No end date|[A-Z][a-z]{2} \d{1,2}, \d{4})/)
-  const range = text.match(/Date range\s*\n+\s*([^\n]+)/)?.[1]?.trim() ?? null
+  const range = (text.match(/Date range\s*\n+\s*([^\n]+)/) ?? text.match(/(?:^|\n)Performance · ([^\n]+)/))?.[1]?.trim() ?? null
   return {
     name: field('Campaign'),
     status: field('Status'),

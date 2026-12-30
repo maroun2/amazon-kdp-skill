@@ -143,8 +143,8 @@ test('listing: title split, authors, linked formats, selected price, logged-out 
 
 test('command sources hold no book ids, account ids or machine paths', () => {
   const files: string[] = []
-  const walk = (d: string) => { for (const f of fs.readdirSync(d)) { const p = path.join(d, f); if (fs.statSync(p).isDirectory()) walk(p); else if (/\.(ts|json|md)$/.test(f)) files.push(p) } }
-  for (const d of ['ads', 'kindle', 'aplus', 'listing', 'lib']) walk(path.join(here, d))
+  const walk = (d: string) => { for (const f of fs.readdirSync(d)) { const p = path.join(d, f); if (fs.statSync(p).isDirectory()) walk(p); else if (/\.(ts|json|md|txt|html)$/.test(f)) files.push(p) } }
+  for (const d of ['ads', 'print', 'fixtures', 'kindle', 'aplus', 'listing', 'lib']) walk(path.join(here, d))
   walk(path.join(here, '..', 'examples', 'specs'))
   files.push(path.join(here, '..', 'docs', 'COMMANDS.md'))
   const bad: string[] = []
