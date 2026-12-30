@@ -18,14 +18,14 @@ before(async () => { browser = await chromium.launch({ executablePath: resolveCh
 after(async () => { await browser?.close() })
 
 /** The real flow against the local pages: Bookshelf text, then the pricing sample, then the Bookshelf again. */
-async function flow(opts: { confirm?: boolean; shelf?: string; html?: string; onceDir?: string } = {}) {
+async function flow(opts: { confirm?: boolean; shelf?: string; html?: string; onceDir?: string; dump?: (name: string) => Promise<unknown> } = {}) {
   process.env.KDP_ONCE_DIR = opts.onceDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'print-price-'))
   await page?.close()
   page = await browser.newPage({ offline: true })
   const committed: string[] = []
   let pressed: string[] = []
   const { commit } = makeCommitter('print:price', !opts.confirm, committed, () => {})
-  const run = changePrice({ spec: raw, page, dryRun: !opts.confirm, commit, log: () => {}, dump: async () => '' }, {
+  const run = changePrice({ spec: raw, page, dryRun: !opts.confirm, commit, log: () => {}, dump: async name => { await opts.dump?.(name); return '' } }, {
     openShelf: async () => {
       pressed = ((await page.evaluate('window.clicks')) as string[] | undefined) ?? pressed
       await page.setContent(`<pre></pre>`)
@@ -74,4 +74,9 @@ test('flow: a recalculation later than the waits cannot slip through', async () 
 test('flow: a click without KDP confirmation is outcome_unknown', async () => {
   const r = await flow({ confirm: true, html: sample('print-pricing.html').replace('Your paperback has been submitted', 'Something else') })
   assert.equal(r.code, 'outcome_unknown'); assert.deepEqual([r.committed.length, r.pressed], [1, ['publish']])
+})
+
+test('flow: a price that moves between the check and the click stops the run', async () => {
+  const r = await flow({ confirm: true, dump: async name => { if (name === '3-filled') await page.evaluate(`document.getElementById('price-input-gbp').value = '8.99'`) } })
+  assert.equal(r.code, 'form_mismatch'); assert.deepEqual([r.committed, r.pressed], [[], []])
 })

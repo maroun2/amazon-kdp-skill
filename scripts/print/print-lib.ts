@@ -50,9 +50,8 @@ export function parseShelf(text: string, asin: string): Shelf {
   return { found: true, title, status: row.match(/^(.*?)\s*(?:Submitted on|Last modified on|$)/)?.[1] || null, price: row.match(/\$(\d+\.\d\d) USD/)?.[1] ?? null }
 }
 
-/** The row says "Based on Amazon.com" while it follows that price, "Base this price on" once it is fixed. */
-const linked = (r: { row: string }) => /Based on Amazon\.com/.test(r.row)
-export type PriceRow = { market: string; price: string; row: string }
+/** link: a row says "Based on Amazon.com" while it follows that price and "Base this price on Amazon.com" once it is fixed; null when it says neither. */
+export type PriceRow = { market: string; price: string; link: 'linked' | 'fixed' | null; row: string }
 export type PrintPricing = { title: string; rows: PriceRow[]; choices: boolean[]; alerts: string[] }
 export async function readPrintPricing(page: Page): Promise<PrintPricing> {
   const dom = await page.evaluate(`(() => ({
@@ -61,7 +60,7 @@ export async function readPrintPricing(page: Page): Promise<PrintPricing> {
       let e = input
       for (let k = 0; k < 15 && e; k++) { e = e.parentElement; if (e && /^\\s*Amazon\\.[a-z.]+/.test(e.innerText || '')) break }
       const t = (e?.innerText || '').replace(/\\s+/g, ' ').trim()
-      return { market: (t.match(/^Amazon\\.[a-z.]+/) || [''])[0], price: input.value, row: t.slice(0, 260) }
+      return { market: (t.match(/^Amazon\\.[a-z.]+/) || [''])[0], price: input.value, link: /Based on Amazon\\.com/.test(t) ? 'linked' : /Base this price on Amazon\\.com/.test(t) ? 'fixed' : null, row: t.slice(0, 260) }
     }),
     choices: Array.from(document.querySelectorAll('input[type=checkbox], input[type=radio]')).map(c => c.checked),
   }))()`) as Omit<PrintPricing, 'alerts'>
@@ -86,7 +85,7 @@ export function filledProblems(before: PrintPricing, filled: PrintPricing, want:
   const d: string[] = []
   if (filled.rows.map(r => r.market).join() !== before.rows.map(r => r.market).join()) d.push('the marketplace list changed')
   for (const r of filled.rows) if (priceNumber(r.price) !== priceNumber(want[r.market] ?? '')) d.push(`${r.market} shows ${r.price}, wanted ${want[r.market]}`)
-  for (const r of filled.rows) if (linked(r)) d.push(`${r.market} still follows ${PRIMARY}`)
+  for (const r of filled.rows) if (r.market !== PRIMARY && r.link !== 'fixed') d.push(`${r.market} ${r.link ? 'still follows' : 'does not say whether it follows'} ${PRIMARY}`)
   if (JSON.stringify(filled.choices) !== JSON.stringify(before.choices)) d.push('a checkbox or territory choice changed')
   return [...d, ...filled.alerts.map(a => `KDP alert: ${a}`)]
 }
@@ -106,7 +105,7 @@ export async function fillPrimaryPrice(page: Page, before: PrintPricing, to: str
   await afterPrimary()
   for (const market of Object.keys(want).filter(m => m !== PRIMARY)) {
     const now = (await readPrintPricing(page)).rows.find(r => r.market === market)
-    if (now && (differs(now) || linked(now))) await type(market)
+    if (now && (differs(now) || now.link !== 'fixed')) await type(market)
   }
   await page.waitForTimeout(wait.recalculated)
   const filled = await readPrintPricing(page)
