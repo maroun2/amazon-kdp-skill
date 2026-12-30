@@ -244,10 +244,20 @@ export async function runCommand<S>(def: CommandDef<S>, argv = process.argv.slic
     emit({ ok: true, dryRun, outDir: out, committed, writeRequests: suspicious.length ? suspicious : undefined, ...result })
   } catch (e) {
     const err = e as { code?: string; message?: string; detail?: unknown }
-    const code = err.code ?? (e instanceof Error && e.name === 'KdpClientError' ? 'kdp' : 'error')
-    emit({ ok: false, dryRun, code, error: err.message ?? String(e), detail: err.detail, committed, outDir: out || undefined })
+    const { code, error } = failure(e, committed)
+    emit({ ok: false, dryRun, code, error, detail: err.detail, committed, outDir: out || undefined })
     process.exitCode = code === 'invalid_spec' ? 2 : 1
   }
+}
+
+/** Code and text of a failed run. After a click, an error the command did not raise itself (sign-in
+ * on the way out, a browser timeout) says nothing about the click: that is outcome_unknown. */
+export function failure(e: unknown, committed: string[]): { code: string; error: string } {
+  const err = e as { code?: string; message?: string }
+  const code = err.code ?? (e instanceof Error && e.name === 'KdpClientError' ? 'kdp' : 'error')
+  const error = err.message ?? String(e)
+  if (!committed.length || e instanceof CmdError) return { code, error }
+  return { code: 'outcome_unknown', error: `Pressed: ${committed.join(', ')}. Then the run failed (${code}): ${error} Read the account; do not run this again.` }
 }
 
 /** The only path to a state-changing click: refuses in a dry run, claims the once-key first. */

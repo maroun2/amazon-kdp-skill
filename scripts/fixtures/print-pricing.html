@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><title>Paperback pricing sample</title>
+<!-- Invented numbers. KDP behaviour kept: rows based on Amazon.com are recalculated when its price
+     changes; a row that was typed into is unlinked and keeps its value. -->
+<h1>Example Book</h1>
+<input type="radio" name="territory-selection-type" id="worldwide-rights" checked>All territories
+<input type="radio" name="territory-selection-type" id="individual-territories">Individual territories
+<table><tbody id="rows"></tbody></table>
+<div class="a-alert-error" id="alert" style="display:none">Example alert</div>
+<button type="button" onclick="count('draft')">Save as Draft</button>
+<button type="button" onclick="count('publish');document.body.insertAdjacentHTML('beforeend','<p>Your paperback has been submitted</p>')">Publish Your Paperback Book</button>
+<script>{
+  window.clicks = []
+  window.count = w => window.clicks.push(w)
+  const rows = [
+    ['Amazon.com', 'usd', '10.99', 1], ['Amazon.ca', 'cad', '14.50', 1.4], ['Amazon.co.jp', 'jpy', '1500', 150],
+    ['Amazon.co.uk', 'gbp', '8.20', 0.8], ['Amazon.com.be', 'eur', '9,30', 0.9], ['Amazon.de', 'eur', '9,30', 0.9],
+    ['Amazon.pl', 'pln', '40,10', 4],
+  ]
+  document.getElementById('rows').innerHTML = rows.map(([m, c, p]) =>
+    `<tr><td>${m}</td><td><input type="text" id="price-input-${c}" value="${p}"> ${c.toUpperCase()}</td><td><input type="checkbox" checked disabled> 60%</td><td class="link">${m === 'Amazon.com' ? '' : 'Based on Amazon.com'}</td></tr>`).join('')
+  const inputs = [...document.querySelectorAll('input[id^=price-input-]')]
+  const linked = inputs.map((_, i) => i > 0)
+  inputs.forEach((input, i) => input.addEventListener('change', () => {
+    if (i > 0) { linked[i] = false; document.querySelectorAll('.link')[i].textContent = 'Base this price on Amazon.com'; return }
+    inputs.forEach((other, k) => {
+      if (!linked[k]) return
+      const v = Number(input.value) * rows[k][3]
+      other.value = rows[k][1] === 'jpy' ? String(Math.round(v)) : v.toFixed(2).replace('.', /eur|pln/.test(rows[k][1]) ? ',' : '.')
+    })
+  }))
+}</script>

@@ -8,7 +8,7 @@ import {
 } from './ads-lib.js'
 
 /** Header plus metric tiles: the Overview tab shows "Total cost" and "Purchases" tiles, the older page a metrics row and an ad-group table ("Total: N"). */
-const CAMPAIGN_READY = /Status:[\s\S]*(?:Total cost\s*\n\s*(?:\$[\d.,]+|[-–—])\s*\n[\s\S]*Purchases\s*\n|Total: \d+)/
+export const CAMPAIGN_READY = /Status:[\s\S]*(?:Total cost\s*\n\s*(?:\$[\d.,]+|[-–—])\s*\n[\s\S]*Purchases\s*\n|Total: \d+)/
 
 export async function readCampaignStatus(ctx: Pick<Ctx<unknown>, 'page' | 'log' | 'dump'>, entityId: string, campaignId: string, adGroupIds: string[] = []) {
   const { page, log, dump } = ctx

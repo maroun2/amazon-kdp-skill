@@ -1,0 +1,60 @@
+Campaign:example campaign
+Status:Delivering
+Overview
+Ad groups
+Bid adjustments
+All placements
+View: Default
+Columns
+Jan 5 - Jan 31, 2030
+Export
+Placement name
+Campaign bid strategy
+Bid adjustment
+Impressions
+Clicks
+CTR
+Total cost
+CPC
+Purchases
+Sales
+ACOS
+Top of search (first page)
+Dynamic bidding (down only)
+25%
+25%
+100
+4
+4.00%
+$0.40
+$0.10
+1
+$7.40
+5.41%
+Rest of search
+Dynamic bidding (down only)
+0%
+0%
+2,000
+5
+0.25%
+$0.50
+$0.10
+—
+—
+—
+Product pages
+Dynamic bidding (down only)
+0%
+0%
+300
+—
+—
+—
+—
+—
+—
+—
+Total: 3
+2,400
+9

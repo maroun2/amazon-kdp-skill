@@ -1,0 +1,35 @@
+Bookshelf
+Sort by:
+eBook price
+Paperback price
+	
+Example Book: An Example Subtitle
+by Example Author
+	
+Manage title 
+Kindle eBook
+Live With unpublished changes 
+Submitted on January 5, 2030
+	
+$1.99 USD
+View on Amazon 
+ASIN: B0EXAMPLE0
+	
+Continue setup
+Paperback
+Live 
+Submitted on January 5, 2030
+	
+$10.99 USD
+View on Amazon 
+ASIN: B0EXAMPLE1
+	
+Order author copies
+Hardcover
++ Create hardcover
+	
+Second Example
+by Example Author
+Paperback
+Draft 
+Last modified on January 6, 2030

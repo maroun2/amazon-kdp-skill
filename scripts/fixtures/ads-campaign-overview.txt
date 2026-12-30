@@ -1,0 +1,53 @@
+Create campaign
+Campaigns
+Campaign:example campaign
+Status:Delivering
+Type:Sponsored Products - Automatic targeting
+Country:United States
+Schedule:Jan 5, 2030 - No end date
+Budget:$3.00 Daily
+Share Feedback
+Overview
+Ad groups
+Bid adjustments
+Negative targeting
+Budget rules
+Settings
+History
+Performance · Jan 5, 2030 - Jan 31, 2030
+Select a metric
+Total cost
+$1.11
+Select a metric
+Sales
+$22.22
+Select a metric
+Purchases
+3
+Select a metric
+ACOS
+5.00%
+Show chart
+Campaign overview
+Beta
+Dismiss
+
+At A Glance
+
+Your campaign delivered 3 purchases over Jan 5 - Jan 31.
+
+Increase the bid adjustment on converting placements · Jan 5, 2030 - Jan 31, 2030
+
+Total cost
+Sales
+Purchases
+More metrics
+Clicks
+View mode
+Chart
+Table
+Modify placement bids
+Loading dashboard
+Modify bids
+Conditions of use
+Status
