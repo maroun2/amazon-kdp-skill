@@ -3,14 +3,16 @@
  * Lessons encoded:
  * - Typing a new Amazon.com price makes KDP recalculate every marketplace that is "Based on
  *   Amazon.com". Each of them is typed back to the price it had. That unlinks it: from then on it
- *   is a fixed price and no longer follows the Amazon.com price.
+ *   is a fixed price and no longer follows the Amazon.com price. A row that is still linked could
+ *   move later, so none may be left.
  * - All euro marketplaces share one input id, so rows are told apart by the marketplace name.
  * - While KDP publishes an update the pricing page is closed and leads back to the Bookshelf.
  * - "Live With unpublished changes" means the title holds an unsent draft. Publishing a price would
  *   send that draft too, so only a plain "Live" title is accepted.
  */
 import type { Page } from 'playwright'
-import { ASIN_RE, CmdError, obj, specError, str } from '../lib/command.js'
+import { ASIN_RE, CmdError, obj, specError, str, uniqueVisible, type Ctx } from '../lib/command.js'
+import { onceStatus } from '../lib/once.js'
 import { bodyText, visibleAlerts } from '../lib/page.js'
 
 export const PRIMARY = 'Amazon.com'
@@ -34,17 +36,22 @@ export const priceNumber = (s: string) => {
   return /^\d+([.,]\d{1,2})?$/.test(t) ? Number(t.replace(',', '.')) : NaN
 }
 
+export type Shelf = { found: boolean; title: string | null; status: string | null; price: string | null }
 /** The paperback of this ASIN in the Bookshelf text; status is what stands between its name and its date. */
-export function parseShelf(text: string, asin: string): { found: boolean; status: string | null; price: string | null } {
+export function parseShelf(text: string, asin: string): Shelf {
   const at = text.indexOf(`ASIN: ${asin}`)
   const start = at < 0 ? -1 : text.lastIndexOf('\nPaperback\n', at)
-  if (start < 0) return { found: false, status: null, price: null }
+  const missing: Shelf = { found: false, title: null, status: null, price: null }
+  if (start < 0) return missing
   const row = text.slice(start + '\nPaperback\n'.length, at).replace(/\s+/g, ' ').trim()
   // Another "ASIN:" in between means that this ASIN belongs to a different format or book.
-  if (/ASIN:/.test(row)) return { found: false, status: null, price: null }
-  return { found: true, status: row.match(/^(.*?)\s*(?:Submitted on|Last modified on|$)/)?.[1] || null, price: row.match(/\$(\d+\.\d\d) USD/)?.[1] ?? null }
+  if (/ASIN:/.test(row)) return missing
+  const title = [...text.slice(0, start).matchAll(/\n([^\n]+)\nby [^\n]+/g)].at(-1)?.[1].trim() ?? null
+  return { found: true, title, status: row.match(/^(.*?)\s*(?:Submitted on|Last modified on|$)/)?.[1] || null, price: row.match(/\$(\d+\.\d\d) USD/)?.[1] ?? null }
 }
 
+/** The row says "Based on Amazon.com" while it follows that price, "Base this price on" once it is fixed. */
+const linked = (r: { row: string }) => /Based on Amazon\.com/.test(r.row)
 export type PriceRow = { market: string; price: string; row: string }
 export type PrintPricing = { title: string; rows: PriceRow[]; choices: boolean[]; alerts: string[] }
 export async function readPrintPricing(page: Page): Promise<PrintPricing> {
@@ -79,11 +86,12 @@ export function filledProblems(before: PrintPricing, filled: PrintPricing, want:
   const d: string[] = []
   if (filled.rows.map(r => r.market).join() !== before.rows.map(r => r.market).join()) d.push('the marketplace list changed')
   for (const r of filled.rows) if (priceNumber(r.price) !== priceNumber(want[r.market] ?? '')) d.push(`${r.market} shows ${r.price}, wanted ${want[r.market]}`)
+  for (const r of filled.rows) if (linked(r)) d.push(`${r.market} still follows ${PRIMARY}`)
   if (JSON.stringify(filled.choices) !== JSON.stringify(before.choices)) d.push('a checkbox or territory choice changed')
   return [...d, ...filled.alerts.map(a => `KDP alert: ${a}`)]
 }
 
-/** Type the new Amazon.com price, then type back every marketplace that KDP recalculated. Sends nothing. */
+/** Type the new Amazon.com price, then type back every marketplace that KDP recalculated or that still follows it. Sends nothing. */
 export async function fillPrimaryPrice(page: Page, before: PrintPricing, to: string, wait = { typed: 3500, recalculated: 4000 }, afterPrimary: () => Promise<unknown> = async () => {}) {
   const want = Object.fromEntries(before.rows.map(r => [r.market, r.market === PRIMARY ? to : r.price]))
   const type = async (market: string) => {
@@ -96,11 +104,13 @@ export async function fillPrimaryPrice(page: Page, before: PrintPricing, to: str
   await page.waitForTimeout(wait.recalculated)
   const recalculated = (await readPrintPricing(page)).rows.filter(r => r.market !== PRIMARY && differs(r)).map(r => ({ market: r.market, had: want[r.market], kdpProposed: r.price }))
   await afterPrimary()
-  // Read again before each one: typing in one row may have moved another.
-  for (const { market } of recalculated) if ((await readPrintPricing(page)).rows.some(r => r.market === market && differs(r))) await type(market)
+  for (const market of Object.keys(want).filter(m => m !== PRIMARY)) {
+    const now = (await readPrintPricing(page)).rows.find(r => r.market === market)
+    if (now && (differs(now) || linked(now))) await type(market)
+  }
   await page.waitForTimeout(wait.recalculated)
   const filled = await readPrintPricing(page)
-  return { recalculated, filled, problems: filledProblems(before, filled, want) }
+  return { want, recalculated, filled, problems: filledProblems(before, filled, want) }
 }
 
 /** After the one click: true when KDP says it was submitted, false when it shows an alert or nothing in time. */
@@ -113,7 +123,57 @@ export async function waitSubmitted(page: Page, tries = 36, pause = 5000): Promi
   return false
 }
 
-export function requireLive(shelf: ReturnType<typeof parseShelf>): void {
-  if (shelf.found && shelf.status === 'Live') return
-  throw new CmdError('not_live', `The Bookshelf shows this paperback as ${shelf.found ? `"${shelf.status}"` : 'not found'}; only a plain "Live" title gets a new price. Nothing changed.`, shelf)
+export function requireLive(shelf: Shelf, spec: PrintPriceSpec): void {
+  const d: string[] = []
+  if (!shelf.found) d.push('it is not there')
+  else {
+    if (shelf.status !== 'Live') d.push(`status is "${shelf.status}", only a plain "Live" title gets a new price`)
+    // The Bookshelf row is found by ASIN, the pricing page by title id: title and price tie them together.
+    if (shelf.title !== spec.title && !shelf.title?.startsWith(`${spec.title}:`)) d.push(`title is "${shelf.title}"`)
+    if (shelf.price !== spec.from) d.push(`price is ${shelf.price}`)
+  }
+  if (d.length) throw new CmdError('not_live', `Bookshelf check of the paperback: ${d.join('; ')}. Nothing changed.`, shelf)
+}
+
+/** How the flow reaches KDP; the tests give it a local page instead. */
+export type Site = { openShelf: () => Promise<void>; openPricing: () => Promise<void>; wait?: { typed: number; recalculated: number }; submitted?: { tries: number; pause: number } }
+type FlowCtx = Pick<Ctx<PrintPriceSpec>, 'spec' | 'page' | 'dump' | 'dryRun' | 'commit' | 'log'>
+
+/** The whole price change. Everything up to the one commit() only reads and fills the form. */
+export async function changePrice({ spec, page, dump, dryRun, commit, log }: FlowCtx, site: Site): Promise<Record<string, unknown>> {
+  const once = onceKey(spec)
+  const prior = await onceStatus(once)
+  if (prior) throw new CmdError('already_done', `This price change was already sent at ${prior.at}. Read the Bookshelf; never send it again.`)
+  const readShelf = async () => { await site.openShelf(); return parseShelf(await bodyText(page), spec.asin) }
+  const shelfBefore = await readShelf()
+  log({ shelfBefore })
+  requireLive(shelfBefore, spec)
+
+  await site.openPricing()
+  const before = await readPrintPricing(page)
+  await dump('1-before')
+  const wrong = pageProblems(before, spec)
+  if (wrong.length) throw new CmdError('current_mismatch', `Nothing changed: ${wrong.join('; ')}`, before.rows)
+
+  const { want, recalculated, filled, problems } = await fillPrimaryPrice(page, before, spec.to, site.wait, () => dump('2-new-price-only'))
+  await dump('3-filled')
+  log({ recalculated, problems })
+  if (problems.length) throw new CmdError('form_mismatch', `Nothing sent: ${problems.join('; ')}`, filled.rows)
+  const button = page.getByRole('button', { name: PUBLISH_BUTTON, exact: true })
+  await uniqueVisible(button)
+  // The picture takes a moment: read once more, so that what is sent is what was checked.
+  const late = filledProblems(before, await readPrintPricing(page), want)
+  if (late.length) throw new CmdError('form_mismatch', `Nothing sent, the form moved after the check: ${late.join('; ')}`)
+  const result = { titleId: spec.titleId, shelfBefore, before: before.rows.map(r => `${r.market} ${r.price}`), recalculated, filled: filled.rows }
+  if (dryRun) return { ...result, wouldClick: PUBLISH_BUTTON }
+
+  await commit(PUBLISH_BUTTON, button, { once })
+  // From here on an error must never read as "nothing happened".
+  const submitted = await waitSubmitted(page, site.submitted?.tries, site.submitted?.pause).catch(() => false)
+  const alerts = await visibleAlerts(page).catch(() => [])
+  await dump('4-after-publish').catch(() => {})
+  const shelfAfter = await readShelf().catch(e => ({ error: String((e as Error).message) }))
+  await dump('5-bookshelf').catch(() => {})
+  if (!submitted) throw new CmdError('outcome_unknown', 'The publish button was pressed once, but KDP did not confirm it. Look at 4-after-publish and the Bookshelf; do not run this again.', { ...result, alerts, shelfAfter })
+  return { ...result, submitted, shelfAfter, next: 'KDP can take up to 72 hours. The pricing page is closed until then; read all marketplace prices again when the title is plain "Live".' }
 }

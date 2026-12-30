@@ -53,7 +53,7 @@
     "aplus:preview": "tsx scripts/aplus/aplus-preview.ts",
     "aplus:submit": "tsx scripts/aplus/aplus-submit.ts",
     "listing:check": "tsx scripts/listing/listing-check.ts",
-    "test:commands": "tsx --test scripts/test-commands.ts scripts/test-print-price.ts scripts/test-ads-page.ts"
+    "test:commands": "tsx --test scripts/test-commands.ts scripts/test-print-price.ts scripts/test-print-price-flow.ts scripts/test-ads-page.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

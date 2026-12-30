@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { classifyRequest, decideMode, makeCommitter, parseFlags, recoveryStatus } from './lib/command.js'
+import { CmdError, classifyRequest, decideMode, failure, makeCommitter, parseFlags, recoveryStatus } from './lib/command.js'
 import { claimOnce, onceStatus } from './lib/once.js'
 import { afterLabel, imageSize, validateAplus } from './aplus/aplus-lib.js'
 import { parseCampaignHeader, parseMetrics, parsePlacementsText, uniqueNameAnswer, validateBids, validateSpAuto } from './ads/ads-lib.js'
@@ -44,6 +44,14 @@ test('commit gate: refuses in a dry run, claims once-key before the click, never
   await assert.rejects(claimOnce('kindle-publish:T1', 'other'), (e: { code?: string }) => e.code === 'already_done')
   assert.deepEqual(clicks, ['publish'])
   assert.deepEqual(committed, ['Publish'])
+})
+
+test('after a click an outside error is outcome_unknown, never "not done"', () => {
+  const auth = Object.assign(new Error('Session expired.'), { code: 'auth_required' })
+  assert.equal(failure(auth, []).code, 'auth_required')
+  assert.equal(failure(auth, ['Publish']).code, 'outcome_unknown')
+  assert.match(failure(new Error('Timeout'), ['Publish']).error, /Pressed: Publish.*do not run this again/)
+  assert.equal(failure(new CmdError('readback_mismatch', 'x'), ['Save']).code, 'readback_mismatch')
 })
 
 test('session recovery keeps only the login:remote status word, never its URL', () => {
@@ -152,6 +160,8 @@ test('command sources hold no book ids, account ids or machine paths', () => {
     const t = fs.readFileSync(f, 'utf8')
     for (const m of t.matchAll(/\bB0[A-Z0-9]{8}\b|\bENTITY[A-Z0-9]{8,}\b|\bA0[0-9A-Z]{15,}\b|\/mnt\/|\/home\/[a-z]/g))
       if (!/EXAMPLE|B0EXAMPLE|B0XXXXXXXX/.test(m[0])) bad.push(`${path.relative(here, f)}: ${m[0]}`)
+    for (const m of t.matchAll(/"titleId":\s*"([^"…]+)"|[\w.+-]+@[\w-]+\.[a-z]{2,}/g))
+      if (!/EXAMPLE|XXXX|example\./.test(m[0])) bad.push(`${path.relative(here, f)}: ${m[0]}`)
   }
   assert.deepEqual(bad, [])
 })

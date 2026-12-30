@@ -28,14 +28,16 @@ test('prices: both decimal marks and spaces; what cannot be read never matches',
 test('Bookshelf: the paperback row of the ASIN, and only plain Live passes', () => {
   const text = sample('print-bookshelf.txt')
   const row = parseShelf(text, 'B0EXAMPLE1')
-  assert.deepEqual(row, { found: true, status: 'Live', price: '10.99' })
-  requireLive(row)
+  assert.deepEqual(row, { found: true, title: 'Example Book: An Example Subtitle', status: 'Live', price: '10.99' })
+  requireLive(row, raw)
+  assert.throws(() => requireLive(row, { ...raw, title: 'Example' }), /title is/)
+  assert.throws(() => requireLive(row, { ...raw, from: '9.99' }), /price is/)
   assert.equal(parseShelf(text, 'B0EXAMPLE0').found, false, 'the Kindle ASIN is not a paperback')
   assert.equal(parseShelf(text, 'B0EXAMPLE9').found, false)
   for (const status of ['Live Updates publishing', 'Live With unpublished changes', 'In review', 'Draft']) {
     const other = parseShelf(text.replace('Paperback\nLive ', `Paperback\n${status} `), 'B0EXAMPLE1')
     assert.equal(other.status, status)
-    assert.throws(() => requireLive(other), (e: { code?: string }) => e.code === 'not_live')
+    assert.throws(() => requireLive(other, raw), (e: { code?: string }) => e.code === 'not_live')
   }
 })
 
@@ -87,8 +89,8 @@ test('wrong book, wrong price, unnamed or doubled rows and alerts stop before ty
 })
 
 test('a changed territory choice or a missing row is a problem', async () => {
-  const p = await load()
-  const want = prices(p)
+  const opened = await load()
+  const { filled: p, want } = await fillPrimaryPrice(page, opened, raw.to, quick)
   assert.deepEqual(filledProblems(p, p, want), [])
   assert.match(filledProblems(p, { ...p, rows: p.rows.slice(0, -1) }, want).join(), /list changed/)
   await page.locator('#individual-territories').check()
